@@ -317,6 +317,9 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     /// Every angle's sound is on the timeline on its own track, and the editor picks which one is audible
     /// at each point. nil for groups made before this, which keep the sound linked to the picture.
     var allAngleAudio: Bool?
+    /// The angle edits on the timeline, in order, as Final Cut keeps them: one per run of a picture angle
+    /// and sound set. Kept in step with the clips; old projects get it when they open.
+    var edits: [MulticamEdit]?
 
     init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil,
          audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil,
@@ -1051,7 +1054,17 @@ extension Project {
             captions = nil
             captionFixes = nil
         }
+        refreshMulticamEdits()
     }
+}
+
+/// One stretch of a multicam clip that shows one picture angle and plays one set of sound angles.
+struct MulticamEdit: Codable, Hashable {
+    var start: Double
+    var duration: Double
+    var videoAngle: Int
+    /// The sound angles playing here, in order. Several when several microphones are on at once.
+    var audioAngles: [Int]
 }
 
 /// The level of a camera's sound that isn't the audible one in a group with every angle's sound on the timeline.
@@ -1061,6 +1074,42 @@ enum MulticamAudio {
 }
 
 extension Project {
+    /// The angle edits of a group, read from its clips: consecutive pieces on the same picture angle and
+    /// the same audible sound make one edit.
+    func derivedMulticamEdits(groupID: UUID) -> [MulticamEdit] {
+        guard let g = multicamGroup(groupID) else { return [] }
+        let pictures = clips.filter { $0.multicamGroupID == groupID && $0.kind == .video }.sorted { $0.start < $1.start }
+        let sounds = clips.filter { $0.multicamGroupID == groupID && $0.kind == .audio }
+        var edits: [MulticamEdit] = []
+        for piece in pictures {
+            let angle = piece.multicamAngle ?? 0
+            let middle = piece.start + piece.duration / 2
+            let audio: [Int]
+            if g.allAngleAudio == true {
+                audio = Array(Set(sounds.filter { $0.start <= middle && $0.end > middle && MulticamAudio.isAudible($0) }
+                    .compactMap(\.multicamAngle))).sorted()
+            } else {
+                // Groups from before separate sound: the sound follows the picture.
+                audio = [angle]
+            }
+            if var last = edits.last, abs(last.start + last.duration - piece.start) < 1e-6,
+               last.videoAngle == angle, last.audioAngles == audio {
+                last.duration += piece.duration
+                edits[edits.count - 1] = last
+            } else {
+                edits.append(MulticamEdit(start: piece.start, duration: piece.duration, videoAngle: angle, audioAngles: audio))
+            }
+        }
+        return edits
+    }
+
+    /// Writes each group's edit list from its clips. Called whenever the project is changed or opened.
+    mutating func refreshMulticamEdits() {
+        guard let groups = multicamGroups, !groups.isEmpty else { return }
+        let fresh = groups.map { derivedMulticamEdits(groupID: $0.id) }
+        for i in groups.indices { multicamGroups![i].edits = fresh[i] }
+    }
+
     /// The time span a group's segments cover, and the common-timeline time at its start.
     func groupSpan(groupID: UUID) -> (start: Double, end: Double, common: Double)? {
         let segments = clips.filter { $0.multicamGroupID == groupID && $0.kind == .video }

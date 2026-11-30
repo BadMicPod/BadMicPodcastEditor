@@ -3185,6 +3185,7 @@ final class EditorModel: ObservableObject {
         var p = p
         for i in p.assets.indices where p.assets[i].bookmark == nil { p.assets[i].bookmark = Bookmark.make(p.assets[i].path) }
         for i in (p.folders ?? []).indices where p.folders![i].bookmark == nil { p.folders![i].bookmark = Bookmark.make(p.folders![i].path) }
+        p.refreshMulticamEdits()
         project = p
         fileURL = url
         isDirty = false

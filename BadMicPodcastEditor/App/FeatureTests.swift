@@ -364,6 +364,48 @@ enum FeatureTests {
                   "\(kept.count) sound clips")
         }
 
+        // Edit list: read from the clips, kept with the project, and made for projects saved without it.
+        func editSummary(_ model: EditorModel, _ id: UUID) -> [String] {
+            (model.project.multicamGroup(id)?.edits ?? []).map { "\($0.start)+\($0.duration) v\($0.videoAngle) a\($0.audioAngles)" }
+        }
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            check("edits: one edit before any switch", editSummary(model, group.id) == ["0.0+100.0 v0 a[0]"],
+                  "\(editSummary(model, group.id))")
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let expected = ["0.0+10.0 v0 a[0]", "10.0+50.0 v1 a[1]", "60.0+40.0 v0 a[0]"]
+            check("edits: a switch makes three edits, sound follows", editSummary(model, group.id) == expected,
+                  "\(editSummary(model, group.id))")
+            model.undo()
+            check("edits: undo restores the edit list", editSummary(model, group.id) == ["0.0+100.0 v0 a[0]"])
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(model.project),
+               let back = try? JSONDecoder().decode(Project.self, from: data) {
+                check("edits: survive saving and opening",
+                      back.multicamGroup(group.id)?.edits == model.project.multicamGroup(group.id)?.edits)
+                // An old project has no edit list: strip it from the saved file, open it, and it gets one.
+                if var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   var groups = json["multicamGroups"] as? [[String: Any]] {
+                    for i in groups.indices { groups[i].removeValue(forKey: "edits") }
+                    json["multicamGroups"] = groups
+                    if let old = try? JSONSerialization.data(withJSONObject: json),
+                       var opened = try? JSONDecoder().decode(Project.self, from: old) {
+                        check("old projects open without an edit list", opened.multicamGroup(group.id)?.edits == nil)
+                        opened.refreshMulticamEdits()
+                        check("old projects get their edit list when opened",
+                              (opened.multicamGroup(group.id)?.edits?.count ?? 0) == 3)
+                    } else {
+                        check("old projects open without an edit list", false, "couldn't read the stripped file")
+                    }
+                } else {
+                    check("old projects open without an edit list", false, "couldn't edit the saved file")
+                }
+            } else {
+                check("edits: survive saving and opening", false, "couldn't encode the project")
+            }
+        }
+
         // Collapse: segments keep their footage and timing as normal clips; the group goes.
         if let m = makeGroupModel(offsets: [0, 0]) {
             m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
