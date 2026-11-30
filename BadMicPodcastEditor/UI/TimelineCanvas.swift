@@ -1696,12 +1696,25 @@ final class TimelineCanvas: NSView {
         return CGRect(x: mx, y: 0, width: 8, height: TimelineLayout.ruler)
     }
 
+    /// Each angle of a multicam group has its own colour, so the timeline shows which camera is on.
+    private func angleTint(_ c: Clip) -> NSColor? {
+        guard c.kind == .video, c.multicamGroupID != nil, let angle = c.multicamAngle else { return nil }
+        let hues: [CGFloat] = [0.58, 0.08, 0.36, 0.78, 0.14, 0.92, 0.47, 0.02, 0.66]
+        return NSColor(hue: hues[angle % hues.count], saturation: 0.42, brightness: 0.52, alpha: 1)
+    }
+
+    private func angleName(_ c: Clip) -> String? {
+        guard let angle = c.multicamAngle, let group = model.project.multicamGroup(c.multicamGroupID) else { return nil }
+        if let names = group.angleNames, angle < names.count, !names[angle].isEmpty { return names[angle] }
+        return "Angle \(angle + 1)"
+    }
+
     private func drawClip(_ c: Clip, ctx: CGContext, alpha: CGFloat) {
         guard let full = rect(for: c) else { return }
         guard full.maxX > -4, full.minX < bounds.width + 4, full.maxY > TimelineLayout.ruler, full.minY < bounds.height else { return }
         let r = full.insetBy(dx: 0, dy: 2).insetBy(dx: min(0.5, full.width / 4), dy: 0)
         let thumbs = model.thumbnails
-        let base = thumbs ? Theme.NS.clip(c.kind) : Theme.NS.clipType(c.kind)
+        let base = angleTint(c) ?? (thumbs ? Theme.NS.clip(c.kind) : Theme.NS.clipType(c.kind))
         let selected = model.selection.contains(c.id) || magicMarks.selected.contains(c.id)
         let hovered = hover?.id == c.id
         var zone = hovered ? hover?.zone : magicZone(c.id)
@@ -1763,6 +1776,7 @@ final class TimelineCanvas: NSView {
             // Files from Finder being dropped have no library item yet: their outline shows the file's name, not "Missing".
             var label = c.assetID == nil && c.kind.usesSource && ghosts.contains(where: { $0.id == c.id })
                 ? (fileGhostLabel ?? "") : model.project.name(of: c)
+            if let name = angleName(c) { label = "Multicam: " + name }
             if c.isFreeze { label += "   Freeze" } else if abs(c.speed - 1) > 0.001 { label += "   \(Int((c.speed * 100).rounded()))%" }
             if c.isReversed { label += "   Reversed" }
             if c.kind == .audio, abs(c.gainDB) > 0.05 { label += "   " + formatDB(c.gainDB) }

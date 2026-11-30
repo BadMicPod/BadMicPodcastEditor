@@ -207,6 +207,14 @@ enum KeyCommands {
             return true
         }
         // Multicam angle switches are now handled by the shortcut system (remappable in Settings).
+        // Option + number changes the whole segment under the playhead without adding a cut.
+        if let combo, combo.option, !combo.command, !combo.control, !combo.shift,
+           let n = Int(combo.key), (1...9).contains(n), keys.action(for: combo) == nil {
+            guard UserDefaults.standard.object(forKey: "multicamAngleKeysEnabled") as? Bool ?? true else { return false }
+            guard model.multicamClipAtPlayhead != nil else { return false }
+            model.switchMulticamSegment(to: n - 1)
+            return true
+        }
 
         guard let combo, let action = keys.action(for: combo) else { return false }
         // ⌘ shortcuts of menu items go to the menu, so it flashes.

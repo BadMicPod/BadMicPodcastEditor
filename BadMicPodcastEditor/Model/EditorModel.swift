@@ -142,7 +142,12 @@ final class EditorModel: ObservableObject {
     @Published var sticky = UserDefaults.standard.bool(forKey: "stickyEdges") {
         didSet { UserDefaults.standard.set(sticky, forKey: "stickyEdges") }
     }
-    @Published private(set) var isPlaying = false
+    @Published private(set) var isPlaying = false {
+        didSet { if !isPlaying { collapseLiveSwitches() } }
+    }
+    /// Undo depth when the first angle switch of this play session was made. Switches made while
+    /// playing are merged into one undo step back to there, when playback stops.
+    private var liveSwitchUndoBase: Int?
     @Published private(set) var fileURL: URL?
     @Published private(set) var isDirty = false
     @Published var showExport = false
@@ -2097,6 +2102,20 @@ final class EditorModel: ObservableObject {
             }
         }
     }
+    /// Changes the angle of the whole multicam segment under the playhead, without adding a cut.
+    /// Where the new angle has no footage for part of the segment, that part keeps the old angle.
+    func switchMulticamSegment(to angle: Int, scope: MulticamSwitchScope = MulticamSwitchScope(rawValue: UserDefaults.standard.string(forKey: "multicamSwitchScope") ?? "") ?? .videoAndAudio) {
+        guard let c = multicamClipAtPlayhead else { return }
+        switchMulticamAngle(at: c.start, to: angle, scope: scope)
+    }
+
+    /// Ends a play session's angle switches as one undo step: back to the state before the first switch.
+    private func collapseLiveSwitches() {
+        guard let base = liveSwitchUndoBase else { return }
+        liveSwitchUndoBase = nil
+        if undoStack.count > base + 1 { undoStack.removeSubrange((base + 1)...) }
+    }
+
     func switchMulticamAngle(at t: Double, to angle: Int, scope: MulticamSwitchScope = MulticamSwitchScope(rawValue: UserDefaults.standard.string(forKey: "multicamSwitchScope") ?? "") ?? .videoAndAudio) {
         guard let c = multicamClipAtPlayhead, let group = project.multicamGroup(c.multicamGroupID) else { return }
         guard angle >= 0, angle < group.angleAssetIDs.count else { return }
@@ -2134,6 +2153,7 @@ final class EditorModel: ObservableObject {
         let newHasAudio = assets[newAsset]?.hasAudio ?? false
 
         // Split at the edges and change the middle in ONE mutate, so one undo takes it all back.
+        if isPlaying, liveSwitchUndoBase == nil { liveSwitchUndoBase = undoStack.count }
         mutate { p in
             guard let original = p.clips.first(where: { $0.id == clipID }) else { return }
             let editable = p.linked([clipID]).filter { id in
