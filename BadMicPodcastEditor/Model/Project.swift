@@ -312,6 +312,8 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     var angleNames: [String]?
     /// How sure audio sync was per angle, 0...1 (nil for groups made before this was kept).
     var syncConfidence: [Double]?
+    /// Angles whose sound runs under the whole clip on their own audio track, and is never switched.
+    var masterAudioAngles: [Int]?
 
     init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil,
          audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil,
@@ -1050,6 +1052,31 @@ extension Project {
 }
 
 extension Project {
+    mutating func ensureAudioTracks(_ count: Int) {
+        while audioTracks.count < count { audioTracks.append(Track(kind: .audio)) }
+    }
+
+    /// A camera's sound for a master audio angle: `duration` seconds of the common timeline from `common`,
+    /// placed at `start` and clipped to the footage that camera has. Lands on audio track `track`.
+    func masterAudioClip(groupID: UUID, angle: Int, track: Int, start: Double, duration: Double, common: Double) -> Clip? {
+        guard let g = multicamGroup(groupID), g.angleAssetIDs.indices.contains(angle),
+              audioTracks.indices.contains(track) else { return nil }
+        let byID = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
+        var lo = common
+        var hi = common + duration
+        if let covered = g.coverage(ofAngle: angle, assets: byID) {
+            lo = max(lo, covered.lowerBound)
+            hi = min(hi, covered.upperBound)
+        }
+        guard hi - lo > 1e-6 else { return nil }
+        var clip = Clip(trackID: audioTracks[track].id, kind: .audio, assetID: g.angleAssetIDs[angle],
+                        start: start + (lo - common), duration: hi - lo)
+        clip.sourceStart = max(0, lo + g.syncOffsets[angle] + (g.audioSyncOffsets?[angle] ?? 0))
+        clip.multicamGroupID = groupID
+        clip.multicamAngle = angle
+        return clip
+    }
+
     /// Adds a camera to a group at the end of its order.
     mutating func appendMulticamAngle(groupID: UUID, asset: MediaAsset, offset: Double, confidence: Double) {
         guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }

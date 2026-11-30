@@ -1938,8 +1938,10 @@ final class EditorModel: ObservableObject {
     }
 
     func createMulticamGroup(from ids: [UUID]) async -> UUID? {
-        let assets = ids.compactMap { project.asset($0) }.filter { $0.kind == .video }
-        guard assets.count >= 2 else { return nil }
+        let picked = ids.compactMap { project.asset($0) }.filter { $0.kind == .video || $0.kind == .audio }
+        // The first angle is the picture the clip starts on, so cameras go first; separate recorders follow.
+        let assets = picked.filter { $0.kind == .video } + picked.filter { $0.kind == .audio }
+        guard assets.count >= 2, assets.first?.kind == .video else { return nil }
         let urls = assets.map(\.url)
         // Timecode is exact when every camera recorded it; sound is the fallback.
         var starts: [Double?] = []
@@ -2000,11 +2002,41 @@ final class EditorModel: ObservableObject {
 
     func createMulticamFromSelection() {
         let ids = project.assets.map(\.id).filter { mediaSelection.contains($0) }
-        let videos = ids.filter { project.asset($0)?.kind == .video }
-        guard videos.count >= 2 else { return }
+        let angles = ids.filter { [.video, .audio].contains(project.asset($0)?.kind) }
+        guard angles.count >= 2 else { return }
         Task { @MainActor in
-            guard let groupID = await self.createMulticamGroup(from: videos) else { return }
+            guard let groupID = await self.createMulticamGroup(from: angles) else { return }
             self.addMulticamAtPlayhead(groupID)
+        }
+    }
+
+    /// Makes a camera's sound the master audio of its group: it runs under the whole clip on its own audio
+    /// track (camera N on A(N)) and is never switched. Turning it off removes that sound.
+    func setMulticamMasterAudio(groupID: UUID, angle: Int, on: Bool) {
+        guard let group = project.multicamGroup(groupID), group.angleAssetIDs.indices.contains(angle) else { return }
+        if on, project.asset(group.angleAssetIDs[angle])?.hasAudio != true { return }
+        mutate { p in
+            guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+            var masters = p.multicamGroups![gi].masterAudioAngles ?? []
+            if on { if !masters.contains(angle) { masters.append(angle) } } else { masters.removeAll { $0 == angle } }
+            masters.sort()
+            p.multicamGroups![gi].masterAudioAngles = masters.isEmpty ? nil : masters
+            p.clips.removeAll { $0.multicamGroupID == groupID && $0.multicamAngle == angle && $0.kind == .audio && $0.linkID == nil }
+            if on {
+                // The masters carry the sound, so the cameras' own linked sound goes (one undo step brings it back).
+                p.clips.removeAll { $0.multicamGroupID == groupID && $0.kind == .audio && $0.linkID != nil }
+                for i in p.clips.indices where p.clips[i].multicamGroupID == groupID && p.clips[i].kind == .video {
+                    p.clips[i].linkID = nil
+                }
+            }
+            let segments = p.clips.filter { $0.multicamGroupID == groupID && $0.kind == .video }
+            guard on, let first = segments.min(by: { $0.start < $1.start }), let end = segments.map(\.end).max() else { return }
+            let common = first.sourceStart - p.multicamGroups![gi].syncOffsets[first.multicamAngle ?? 0]
+            p.ensureAudioTracks(angle + 1)
+            if let clip = p.masterAudioClip(groupID: groupID, angle: angle, track: angle, start: first.start,
+                                            duration: end - first.start, common: common) {
+                p.clips.append(clip)
+            }
         }
     }
 
@@ -2028,7 +2060,9 @@ final class EditorModel: ObservableObject {
         v.multicamAngle = 0
         v.sourceStart = offset0 + lower
         var clips: [Clip] = [v]
-        if firstAsset.hasAudio {
+        // With master audio, the picture carries no sound of its own: the masters play underneath.
+        let masters = group.masterAudioAngles ?? []
+        if firstAsset.hasAudio, masters.isEmpty {
             let link = UUID()
             v.linkID = link
             var au = Clip(trackID: aTrack, kind: .audio, assetID: group.angleAssetIDs[0], start: start, duration: dur)
@@ -2037,6 +2071,15 @@ final class EditorModel: ObservableObject {
             au.multicamAngle = 0
             au.sourceStart = offset0 + audio0 + lower
             clips = [v, au]
+        }
+        if !masters.isEmpty {
+            mutate { $0.ensureAudioTracks((masters.max() ?? 0) + 1) }
+            for angle in masters {
+                if let clip = project.masterAudioClip(groupID: groupID, angle: angle, track: angle, start: start,
+                                                      duration: dur, common: lower) {
+                    clips.append(clip)
+                }
+            }
         }
         insert(clips)
     }
@@ -2248,6 +2291,16 @@ final class EditorModel: ObservableObject {
         // Only switch where the new angle actually has footage. Its coverage is worked out in
         // timeline time from this segment's own sourceStart, so cuts after earlier switches
         // keep working. Parts the new angle doesn't cover keep the old one: no black frames.
+        // An audio-only recorder has no picture: it can take the sound, but not the picture.
+        if scope != .audioOnly, project.asset(group.angleAssetIDs[angle])?.kind == .audio {
+            if !FeatureTests.isHeadless {
+                let alert = BadMicAlert()
+                alert.messageText = "That angle is audio only"
+                alert.informativeText = "It has no picture to show. Switch its sound with Audio only, or pick a camera."
+                alert.runModal()
+            }
+            return
+        }
         let oldOffset = group.syncOffsets.indices.contains(curAngle) ? group.syncOffsets[curAngle] : 0
         let newOffset = group.syncOffsets[angle]
         let assets = Dictionary(uniqueKeysWithValues: project.assets.map { ($0.id, $0) })

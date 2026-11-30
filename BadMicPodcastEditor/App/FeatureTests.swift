@@ -303,6 +303,30 @@ enum FeatureTests {
             check("angles: group built", false)
         }
 
+        // Master audio: camera 2's sound runs under the clip on A2, clipped to the 60 s it has, never linked
+        // to the picture, and a switch leaves it alone. Turning it off takes it away again.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60]) {
+            let (model, group) = m
+            model.setMulticamMasterAudio(groupID: group.id, angle: 1, on: true)
+            let masters = model.project.clips.filter { $0.kind == .audio && $0.multicamAngle == 1 && $0.linkID == nil }
+            check("master audio: covers only the camera's own footage",
+                  masters.count == 1 && abs(masters[0].start) < 1e-6 && abs(masters[0].duration - 60) < 1e-6
+                      && abs(masters[0].sourceStart) < 1e-6,
+                  masters.map { "start \($0.start) dur \($0.duration)" }.joined(separator: ", "))
+            check("master audio: on its own audio track",
+                  masters.first.map { model.project.audioTracks.indices.contains(1) && $0.trackID == model.project.audioTracks[1].id } == true)
+            check("master audio: the picture's own sound is gone",
+                  !model.project.clips.contains { $0.kind == .audio && $0.linkID != nil })
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let after = model.project.clips.filter { $0.kind == .audio && $0.multicamAngle == 1 && $0.linkID == nil }
+            check("master audio: a switch never cuts it",
+                  after.count == 1 && abs(after[0].start) < 1e-6 && abs(after[0].duration - 60) < 1e-6,
+                  after.map { "start \($0.start) dur \($0.duration)" }.joined(separator: ", "))
+            model.setMulticamMasterAudio(groupID: group.id, angle: 1, on: false)
+            check("master audio: turning it off removes it",
+                  !model.project.clips.contains { $0.kind == .audio && $0.multicamAngle == 1 && $0.linkID == nil })
+        }
+
         // Collapse: segments keep their footage and timing as normal clips; the group goes.
         if let m = makeGroupModel(offsets: [0, 0]) {
             m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)

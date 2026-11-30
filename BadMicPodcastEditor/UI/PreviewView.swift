@@ -506,7 +506,14 @@ struct MulticamAngleBar: View {
             ForEach(group.angleAssetIDs.indices, id: \.self) { i in
                 let asset = model.project.asset(group.angleAssetIDs[i])
                 VStack(spacing: 4) {
-                    if let url = asset?.url {
+                    if asset?.kind == .audio {
+                        // A recorder with no picture: a tile that says so, and still takes the sound.
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Theme.field)
+                            .overlay(Image(systemName: "waveform").font(.system(size: 20)).foregroundStyle(Theme.textDim))
+                            .frame(width: 128, height: 72)
+                            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Theme.ink.opacity(0.1), lineWidth: 1))
+                    } else if let url = asset?.url {
                         LiveAngleView(url: url, time: commonTime + (group.syncOffsets.indices.contains(i) ? group.syncOffsets[i] : 0), isPlaying: model.isPlaying)
                             .frame(width: 128, height: 72)
                             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
@@ -521,6 +528,11 @@ struct MulticamAngleBar: View {
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button("Rename Angle…") { rename(i) }
+                            let master = group.masterAudioAngles?.contains(i) ?? false
+                            Button(master ? "Stop Using as Master Audio" : "Use as Master Audio") {
+                                model.setMulticamMasterAudio(groupID: group.id, angle: i, on: !master)
+                            }
+                            .disabled(model.project.asset(group.angleAssetIDs[i])?.hasAudio != true)
                             Button("Move Earlier in Order") { model.moveMulticamAngle(groupID: group.id, from: i, to: i - 1) }
                                 .disabled(i == 0)
                             Button("Move Later in Order") { model.moveMulticamAngle(groupID: group.id, from: i, to: i + 1) }
