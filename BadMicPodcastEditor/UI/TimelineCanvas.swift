@@ -1709,7 +1709,9 @@ final class TimelineCanvas: NSView {
         return "Angle \(angle + 1)"
     }
 
-    private func drawClip(_ c: Clip, ctx: CGContext, alpha: CGFloat) {
+    private func drawClip(_ c: Clip, ctx: CGContext, alpha baseAlpha: CGFloat) {
+        // A camera's sound that isn't the audible one is drawn faint.
+        let alpha = c.kind == .audio && c.multicamGroupID != nil && !MulticamAudio.isAudible(c) ? baseAlpha * 0.3 : baseAlpha
         guard let full = rect(for: c) else { return }
         guard full.maxX > -4, full.minX < bounds.width + 4, full.maxY > TimelineLayout.ruler, full.minY < bounds.height else { return }
         let r = full.insetBy(dx: 0, dy: 2).insetBy(dx: min(0.5, full.width / 4), dy: 0)
@@ -1779,7 +1781,7 @@ final class TimelineCanvas: NSView {
             if let name = angleName(c) { label = "Multicam: " + name }
             if c.isFreeze { label += "   Freeze" } else if abs(c.speed - 1) > 0.001 { label += "   \(Int((c.speed * 100).rounded()))%" }
             if c.isReversed { label += "   Reversed" }
-            if c.kind == .audio, abs(c.gainDB) > 0.05 { label += "   " + formatDB(c.gainDB) }
+            if c.kind == .audio, abs(c.gainDB) > 0.05, c.multicamGroupID == nil || MulticamAudio.isAudible(c) { label += "   " + formatDB(c.gainDB) }
             var lx = max(r.minX, 0) + 8
             if r.width > 36, c.fadeIn > 0 { lx = max(lx, fadeHandleX(c, r, fadeIn: true) + 10) }
             ctx.saveGState()

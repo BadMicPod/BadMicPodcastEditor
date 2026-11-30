@@ -314,6 +314,9 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     var syncConfidence: [Double]?
     /// Angles whose sound runs under the whole clip on their own audio track, and is never switched.
     var masterAudioAngles: [Int]?
+    /// Every angle's sound is on the timeline on its own track, and the editor picks which one is audible
+    /// at each point. nil for groups made before this, which keep the sound linked to the picture.
+    var allAngleAudio: Bool?
 
     init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil,
          audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil,
@@ -1051,7 +1054,38 @@ extension Project {
     }
 }
 
+/// The level of a camera's sound that isn't the audible one in a group with every angle's sound on the timeline.
+enum MulticamAudio {
+    static let silentDB = -96.0
+    static func isAudible(_ c: Clip) -> Bool { c.gainDB > -60 }
+}
+
 extension Project {
+    /// The time span a group's segments cover, and the common-timeline time at its start.
+    func groupSpan(groupID: UUID) -> (start: Double, end: Double, common: Double)? {
+        let segments = clips.filter { $0.multicamGroupID == groupID && $0.kind == .video }
+        guard let first = segments.min(by: { $0.start < $1.start }), let end = segments.map(\.end).max(),
+              let g = multicamGroup(groupID) else { return nil }
+        let angle = first.multicamAngle ?? 0
+        guard g.syncOffsets.indices.contains(angle) else { return nil }
+        return (first.start, end, first.sourceStart - g.syncOffsets[angle])
+    }
+
+    /// Makes `angle` the audible sound from `from` to `to` in a group with every angle's sound on the timeline.
+    /// Each angle's sound is cut at the edges first, so every angle's pieces line up. `angle` -1 means silence.
+    mutating func setAudibleAngle(groupID: UUID, angle: Int, from: Double, to: Double) {
+        for t in [from, to] {
+            let targets = Set(clips.filter { $0.multicamGroupID == groupID && $0.kind == .audio
+                && $0.start < t - 1e-6 && $0.end > t + 1e-6 }.map(\.id))
+            if !targets.isEmpty { _ = split(ids: targets, at: t) }
+        }
+        for i in clips.indices where clips[i].multicamGroupID == groupID && clips[i].kind == .audio {
+            let middle = (clips[i].start + clips[i].end) / 2
+            guard middle > from, middle < to else { continue }
+            clips[i].gainDB = clips[i].multicamAngle == angle ? 0 : MulticamAudio.silentDB
+        }
+    }
+
     mutating func ensureAudioTracks(_ count: Int) {
         while audioTracks.count < count { audioTracks.append(Track(kind: .audio)) }
     }

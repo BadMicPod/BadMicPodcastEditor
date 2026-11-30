@@ -520,7 +520,7 @@ struct MulticamAngleBar: View {
                             .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(i == (clip.multicamAngle ?? 0) ? Theme.accent : Theme.ink.opacity(0.1), lineWidth: i == (clip.multicamAngle ?? 0) ? 2 : 1))
                             .onTapGesture { model.switchMulticamAngle(at: model.playhead, to: i, scope: scope) }
                     }
-                    Button(name(for: i)) { model.switchMulticamAngle(at: model.playhead, to: i, scope: scope) }
+                    Button((model.activeAudioAngle(groupID: group.id, at: model.playhead) == i ? "♪ " : "") + name(for: i)) { model.switchMulticamAngle(at: model.playhead, to: i, scope: scope) }
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(i == (clip.multicamAngle ?? 0) ? Theme.bg : Theme.text)
                         .padding(.horizontal, 8).padding(.vertical, 4)
@@ -532,7 +532,7 @@ struct MulticamAngleBar: View {
                             Button(master ? "Stop Using as Master Audio" : "Use as Master Audio") {
                                 model.setMulticamMasterAudio(groupID: group.id, angle: i, on: !master)
                             }
-                            .disabled(model.project.asset(group.angleAssetIDs[i])?.hasAudio != true)
+                            .disabled(model.project.asset(group.angleAssetIDs[i])?.hasAudio != true || group.allAngleAudio == true)
                             Button("Move Earlier in Order") { model.moveMulticamAngle(groupID: group.id, from: i, to: i - 1) }
                                 .disabled(i == 0)
                             Button("Move Later in Order") { model.moveMulticamAngle(groupID: group.id, from: i, to: i + 1) }

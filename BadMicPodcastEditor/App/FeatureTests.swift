@@ -327,6 +327,43 @@ enum FeatureTests {
                   !model.project.clips.contains { $0.kind == .audio && $0.multicamAngle == 1 && $0.linkID == nil })
         }
 
+        // Every angle's sound on the timeline. Picture and audible sound are chosen separately by scope.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            let sounds = model.project.clips.filter { $0.kind == .audio }
+            check("all sound: every camera's sound is on the timeline",
+                  sounds.count == 2 && Set(sounds.compactMap(\.multicamAngle)) == [0, 1]
+                      && !model.project.clips.contains { $0.kind == .audio && $0.linkID != nil },
+                  "\(sounds.count) sound clips")
+            check("all sound: the first camera is audible to start", model.activeAudioAngle(groupID: group.id, at: 5) == 0)
+
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoOnly)
+            check("video only: the audible sound stays where it was",
+                  model.activeAudioAngle(groupID: group.id, at: 20) == 0 && model.project.clips.filter { $0.kind == .audio }.count == 2)
+            model.undo()
+
+            model.switchMulticamAngle(at: 10, to: 1, scope: .audioOnly)
+            check("audio only: the picture stays on its camera",
+                  model.project.clips.filter { $0.kind == .video }.count == 1
+                      && model.project.clips.first { $0.kind == .video }?.multicamAngle == 0)
+            check("audio only: camera 2's sound is audible from 10 to 60",
+                  model.activeAudioAngle(groupID: group.id, at: 20) == 1 && model.activeAudioAngle(groupID: group.id, at: 5) == 0)
+            check("audio only: camera 1's sound is back after 60",
+                  model.activeAudioAngle(groupID: group.id, at: 70) == 0)
+            model.undo()
+
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let picture = model.project.clips.first { $0.kind == .video && $0.start >= 10 - 1e-6 && $0.start < 60 }
+            check("video + audio: picture and sound both change",
+                  picture?.multicamAngle == 1 && model.activeAudioAngle(groupID: group.id, at: 20) == 1)
+
+            model.collapseMulticam(groupID: group.id)
+            let kept = model.project.clips.filter { $0.kind == .audio }
+            check("collapse: only the audible sound is kept",
+                  kept.count == 3 && kept.allSatisfy { MulticamAudio.isAudible($0) } && kept.allSatisfy { $0.multicamGroupID == nil },
+                  "\(kept.count) sound clips")
+        }
+
         // Collapse: segments keep their footage and timing as normal clips; the group goes.
         if let m = makeGroupModel(offsets: [0, 0]) {
             m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
@@ -445,7 +482,8 @@ enum FeatureTests {
     }
 
     /// A project with two linked angles (100 s and 60 s) and a multicam clip placed at 0.
-    static func makeGroupModel(offsets: [Double], durations: [Double] = [100, 60]) -> (EditorModel, MulticamGroup)? {
+    static func makeGroupModel(offsets: [Double], durations: [Double] = [100, 60],
+                               allAngleAudio: Bool = false) -> (EditorModel, MulticamGroup)? {
         let assets = offsets.indices.map { i in
             MediaAsset(id: UUID(), path: "/nonexistent/angle\(i + 1).mov", name: "Angle \(i + 1)",
                        kind: .video, duration: durations[min(i, durations.count - 1)], width: 1920, height: 1080,
@@ -453,9 +491,10 @@ enum FeatureTests {
         }
         var p = Project()
         p.assets = assets
-        let group = MulticamGroup(name: "Test", angleAssetIDs: assets.map(\.id),
+        var group = MulticamGroup(name: "Test", angleAssetIDs: assets.map(\.id),
                                   syncOffsets: offsets, angleNames: assets.map(\.name),
                                   syncConfidence: offsets.map { _ in 1 })
+        if allAngleAudio { group.allAngleAudio = true }
         p.multicamGroups = [group]
         let m = EditorModel()
         m.load(p, url: nil)
