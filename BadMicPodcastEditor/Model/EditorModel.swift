@@ -2296,6 +2296,20 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Option-Command-click on an angle: adds or removes its sound over the selected multicam clips, so several
+    /// microphones can play at once. Works in one undo step.
+    func toggleActiveSound(clipIDs: Set<UUID>, angle: Int) {
+        let windows = project.clips.filter { clipIDs.contains($0.id) && $0.kind == .video && $0.multicamCommon != nil }
+        guard !windows.isEmpty else { return }
+        mutate { p in
+            for w in windows {
+                guard let gid = w.multicamGroupID, let wc = w.multicamCommon,
+                      let g = p.multicamGroup(gid), g.allAngleAudio == true, g.angleAssetIDs.indices.contains(angle) else { continue }
+                p.toggleAudioAngle(groupID: gid, from: wc, to: wc + w.duration, angle: angle)
+            }
+        }
+    }
+
     /// Shows a through edit rolled by `seconds` while the mouse is down: nothing is recorded yet. Each call
     /// starts from the project as it was when the roll began, so the preview follows the mouse exactly.
     func previewRollThroughEdit(groupID: UUID, at time: Double, by seconds: Double) {

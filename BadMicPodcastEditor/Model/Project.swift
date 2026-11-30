@@ -1254,6 +1254,26 @@ extension Project {
         clips.append(contentsOf: fresh)
     }
 
+    /// Adds or removes one angle's sound over a stretch of the group's own time. Sound stays on when it's
+    /// on for part of the stretch: the stretch is turned on unless every part of it already plays.
+    mutating func toggleAudioAngle(groupID: UUID, from: Double, to: Double, angle: Int) {
+        setEdits(groupID: groupID, from: from, to: to, videoAngle: nil, audioAngles: nil)
+        guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+        var list = multicamGroups![gi].edits ?? []
+        let inside = list.indices.filter { list[$0].start >= from - 1e-6 && list[$0].start < to - 1e-6 }
+        guard !inside.isEmpty else { return }
+        let allOn = inside.allSatisfy { list[$0].audioAngles.contains(angle) }
+        for i in inside {
+            if allOn {
+                list[i].audioAngles.removeAll { $0 == angle }
+            } else if !list[i].audioAngles.contains(angle) {
+                list[i].audioAngles = (list[i].audioAngles + [angle]).sorted()
+            }
+        }
+        multicamGroups![gi].edits = list
+        setEdits(groupID: groupID, from: from, to: to, videoAngle: nil, audioAngles: nil)
+    }
+
     /// The stretches of [from, to] (common time) where `value` is the same, as (start, end, value), from edits
     /// sorted by start. Neighbours with the same value are joined.
     static func runs<T: Equatable>(_ edits: [MulticamEdit], from: Double, to: Double,

@@ -472,6 +472,16 @@ struct MulticamAngleBar: View {
         return model.project.asset(group.angleAssetIDs[i])?.name ?? "Angle \(i + 1)"
     }
 
+    /// A click switches the picture and sound to the angle. Option-Command-click adds or removes the angle's
+    /// sound instead, so several microphones can play together.
+    private func pick(_ i: Int) {
+        if NSEvent.modifierFlags.contains([.option, .command]), group.allAngleAudio == true {
+            model.toggleActiveSound(clipIDs: [clip.id], angle: i)
+        } else {
+            model.switchMulticamAngle(at: model.playhead, to: i, scope: scope)
+        }
+    }
+
     private func notify(_ title: String, _ text: String) {
         let alert = BadMicAlert()
         alert.messageText = title
@@ -518,9 +528,9 @@ struct MulticamAngleBar: View {
                             .frame(width: 128, height: 72)
                             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(i == (clip.multicamAngle ?? 0) ? Theme.accent : Theme.ink.opacity(0.1), lineWidth: i == (clip.multicamAngle ?? 0) ? 2 : 1))
-                            .onTapGesture { model.switchMulticamAngle(at: model.playhead, to: i, scope: scope) }
+                            .onTapGesture { pick(i) }
                     }
-                    Button((model.activeAudioAngle(groupID: group.id, at: model.playhead) == i ? "♪ " : "") + name(for: i)) { model.switchMulticamAngle(at: model.playhead, to: i, scope: scope) }
+                    Button((model.activeAudioAngle(groupID: group.id, at: model.playhead) == i ? "♪ " : "") + name(for: i)) { pick(i) }
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(i == (clip.multicamAngle ?? 0) ? Theme.bg : Theme.text)
                         .padding(.horizontal, 8).padding(.vertical, 4)

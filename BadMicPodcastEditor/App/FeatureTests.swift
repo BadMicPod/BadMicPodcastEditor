@@ -499,6 +499,19 @@ enum FeatureTests {
                   "sound at 50 is \(String(describing: model.activeAudioAngle(groupID: group.id, at: 50)))")
         }
 
+        // Option-Command-click: an angle's sound is added to or removed from the clip, so several play at once.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.toggleActiveSound(clipIDs: Set(videoPieces(model).map(\.id)), angle: 1)
+            let edits = model.project.multicamGroup(group.id)?.edits ?? []
+            check("sound toggle: adds a second microphone", edits.allSatisfy { $0.audioAngles == [0, 1] }, "\(editSummary(model, group.id))")
+            let playing = model.project.clips.filter { $0.kind == .audio && MulticamAudio.isAudible($0) && $0.start <= 5 && $0.end > 5 }
+            check("sound toggle: both sounds are audible at once", playing.count == 2, "\(playing.count) audible")
+            model.toggleActiveSound(clipIDs: Set(videoPieces(model).map(\.id)), angle: 0)
+            check("sound toggle: a second click removes it again",
+                  (model.project.multicamGroup(group.id)?.edits ?? []).allSatisfy { $0.audioAngles == [1] })
+        }
+
         // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m
