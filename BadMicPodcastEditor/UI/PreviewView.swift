@@ -472,6 +472,13 @@ struct MulticamAngleBar: View {
         return model.project.asset(group.angleAssetIDs[i])?.name ?? "Angle \(i + 1)"
     }
 
+    private func notify(_ title: String, _ text: String) {
+        let alert = BadMicAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
     private func rename(_ i: Int) {
         let alert = BadMicAlert()
         alert.messageText = "Rename angle"
@@ -514,6 +521,28 @@ struct MulticamAngleBar: View {
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button("Rename Angle…") { rename(i) }
+                            Button("Move Earlier in Order") { model.moveMulticamAngle(groupID: group.id, from: i, to: i - 1) }
+                                .disabled(i == 0)
+                            Button("Move Later in Order") { model.moveMulticamAngle(groupID: group.id, from: i, to: i + 1) }
+                                .disabled(i >= group.angleAssetIDs.count - 1)
+                            Button("Re-sync This Angle") {
+                                Task { @MainActor in
+                                    let done = await model.resyncMulticamAngle(groupID: group.id, angle: i)
+                                    if !done {
+                                        notify("Can't re-sync that angle", "It needs timecode, or sound matching the first angle.")
+                                    }
+                                }
+                            }
+                            .disabled(i == 0)
+                            Button("Remove Angle") {
+                                let fell = model.removeMulticamAngle(groupID: group.id, angle: i)
+                                if fell == nil {
+                                    notify("Can't remove that angle", "The reference angle can't be removed, and a group needs at least two angles.")
+                                } else if let fell, fell > 0 {
+                                    notify("Angle removed", "\(fell) segment\(fell == 1 ? "" : "s") that showed it now show \(name(for: 0)).")
+                                }
+                            }
+                            .disabled(i == 0 || group.angleAssetIDs.count <= 2)
                             Divider()
                             Button("Nudge Earlier (1 frame)") { model.nudgeMulticamOffset(groupID: group.id, angle: i, by: -1.0 / model.project.fps) }
                             Button("Nudge Later (1 frame)") { model.nudgeMulticamOffset(groupID: group.id, angle: i, by: 1.0 / model.project.fps) }
@@ -528,6 +557,20 @@ struct MulticamAngleBar: View {
         .padding(6)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.panel.opacity(0.85)))
         .contextMenu {
+            Button("Add Selected Media as Angle") {
+                let known = Set(group.angleAssetIDs)
+                guard let add = model.mediaSelection.first(where: { !known.contains($0) && model.project.asset($0) != nil }) else {
+                    notify("Nothing to add", "Select a camera or audio file in the Media panel first.")
+                    return
+                }
+                Task { @MainActor in
+                    let added = await model.addMulticamAngle(groupID: group.id, assetID: add)
+                    if !added {
+                        notify("Can't add that angle", "The group's first angle must be on the media list.")
+                    }
+                }
+            }
+            Divider()
             Button("Collapse to Normal Clips") { model.collapseMulticam(groupID: group.id) }
             Divider()
             Button("Sync All Angles by Timecode") {

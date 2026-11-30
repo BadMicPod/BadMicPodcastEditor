@@ -324,6 +324,31 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
         self.syncConfidence = syncConfidence
     }
 
+    mutating func removeAngle(_ i: Int) {
+        angleAssetIDs.remove(at: i)
+        syncOffsets.remove(at: i)
+        if audioSyncOffsets?.indices.contains(i) == true { audioSyncOffsets?.remove(at: i) }
+        if angleNames?.indices.contains(i) == true { angleNames?.remove(at: i) }
+        if syncConfidence?.indices.contains(i) == true { syncConfidence?.remove(at: i) }
+    }
+
+    /// Puts the angles in `order`: the new angle at position k is the old angle `order[k]`.
+    mutating func reorderAngles(_ order: [Int]) {
+        func permuted<T>(_ values: [T]) -> [T] { order.allSatisfy({ values.indices.contains($0) }) ? order.map { values[$0] } : values }
+        angleAssetIDs = permuted(angleAssetIDs)
+        syncOffsets = permuted(syncOffsets)
+        audioSyncOffsets = audioSyncOffsets.map(permuted)
+        angleNames = angleNames.map(permuted)
+        syncConfidence = syncConfidence.map(permuted)
+    }
+
+    mutating func setConfidence(_ value: Double, for angle: Int) {
+        var list = syncConfidence ?? Array(repeating: 1, count: angleAssetIDs.count)
+        guard list.indices.contains(angle) else { return }
+        list[angle] = value
+        syncConfidence = list
+    }
+
     /// The span of the common timeline this angle's file covers, in seconds.
     func coverage(ofAngle angle: Int, assets: [UUID: MediaAsset]) -> ClosedRange<Double>? {
         guard angle >= 0, angle < angleAssetIDs.count,
@@ -1025,6 +1050,18 @@ extension Project {
 }
 
 extension Project {
+    /// Adds a camera to a group at the end of its order.
+    mutating func appendMulticamAngle(groupID: UUID, asset: MediaAsset, offset: Double, confidence: Double) {
+        guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+        multicamGroups![gi].angleAssetIDs.append(asset.id)
+        multicamGroups![gi].syncOffsets.append(offset)
+        if multicamGroups![gi].audioSyncOffsets != nil { multicamGroups![gi].audioSyncOffsets!.append(0) }
+        if multicamGroups![gi].angleNames != nil { multicamGroups![gi].angleNames!.append(asset.name) }
+        var confidences = multicamGroups![gi].syncConfidence ?? Array(repeating: 1, count: multicamGroups![gi].angleAssetIDs.count - 1)
+        confidences.append(confidence)
+        multicamGroups![gi].syncConfidence = confidences
+    }
+
     /// Moves the source of every clip showing `angle` (or only its sound, or only its picture) by
     /// `seconds`. A clip that would reach before its media starts loses its head instead, so the
     /// footage stays in step with the rest of the timeline.

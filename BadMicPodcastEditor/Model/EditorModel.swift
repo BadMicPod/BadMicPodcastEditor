@@ -2041,6 +2041,111 @@ final class EditorModel: ObservableObject {
         insert(clips)
     }
 
+    /// Adds a camera to a group, lined up with the reference angle by timecode when both have it, otherwise
+    /// by sound. Clips already on the timeline keep the angles they show.
+    func addMulticamAngle(groupID: UUID, assetID: UUID) async -> Bool {
+        guard let group = project.multicamGroup(groupID), let reference = project.asset(group.angleAssetIDs[0]),
+              let asset = project.asset(assetID), !group.angleAssetIDs.contains(assetID) else { return false }
+        let offset: Double
+        var confidence = 1.0
+        if let offsets = await timecodeOffsets(reference, asset) {
+            offset = offsets
+        } else {
+            let results = await MulticamSync.results(for: [reference.url, asset.url])
+            guard results.count == 2, results[0].hasAudio, results[1].hasAudio else {
+                // No sound to match on: the angle comes in unsynced, at its own start.
+                mutate { p in p.appendMulticamAngle(groupID: groupID, asset: asset, offset: 0, confidence: 0) }
+                return true
+            }
+            offset = results[1].offset
+            confidence = results[1].confidence
+        }
+        mutate { p in p.appendMulticamAngle(groupID: groupID, asset: asset, offset: offset, confidence: confidence) }
+        return true
+    }
+
+    /// The offset of `other` against `reference` from their timecode, when both have it.
+    private func timecodeOffsets(_ reference: MediaAsset, _ other: MediaAsset) async -> Double? {
+        let starts = [await MulticamSync.timecodeStart(reference.url, fps: reference.fps),
+                      await MulticamSync.timecodeStart(other.url, fps: other.fps)]
+        return MulticamSync.timecodeOffsets(starts: starts)?[1]
+    }
+
+    /// Removes a camera from a group. Segments that showed it fall back to the reference angle; the
+    /// count of those is returned. The reference (angle 1) can't be removed, nor can a group drop below two.
+    @discardableResult
+    func removeMulticamAngle(groupID: UUID, angle: Int) -> Int? {
+        guard let group = project.multicamGroup(groupID), angle > 0, angle < group.angleAssetIDs.count,
+              group.angleAssetIDs.count > 2 else { return nil }
+        var fellBack = 0
+        mutate { p in
+            guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+            let g = p.multicamGroups![gi]
+            let reference = (asset: g.angleAssetIDs[0], offset: g.syncOffsets[0], audio: g.audioSyncOffsets?[0] ?? 0)
+            let oldOffset = g.syncOffsets[angle]
+            let oldAudio = g.audioSyncOffsets?[angle] ?? 0
+            for i in p.clips.indices where p.clips[i].multicamGroupID == groupID {
+                guard let shown = p.clips[i].multicamAngle else { continue }
+                if shown == angle {
+                    let isSound = p.clips[i].kind == .audio
+                    let from = isSound ? oldOffset + oldAudio : oldOffset
+                    let to = isSound ? reference.offset + reference.audio : reference.offset
+                    p.clips[i].sourceStart = max(0, p.clips[i].sourceStart - from + to)
+                    p.clips[i].assetID = reference.asset
+                    p.clips[i].multicamAngle = 0
+                    if !isSound { fellBack += 1 }
+                } else if shown > angle {
+                    p.clips[i].multicamAngle = shown - 1
+                }
+            }
+            p.multicamGroups![gi].removeAngle(angle)
+        }
+        return fellBack
+    }
+
+    /// Moves a camera to another place in the group's order. Number keys follow the new order.
+    func moveMulticamAngle(groupID: UUID, from: Int, to: Int) {
+        guard let group = project.multicamGroup(groupID), from != to,
+              group.angleAssetIDs.indices.contains(from), group.angleAssetIDs.indices.contains(to) else { return }
+        mutate { p in
+            guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+            var order = Array(p.multicamGroups![gi].angleAssetIDs.indices)
+            order.insert(order.remove(at: from), at: to)
+            var newPosition = [Int](repeating: 0, count: order.count)
+            for (position, old) in order.enumerated() { newPosition[old] = position }
+            for i in p.clips.indices where p.clips[i].multicamGroupID == groupID {
+                if let shown = p.clips[i].multicamAngle, newPosition.indices.contains(shown) {
+                    p.clips[i].multicamAngle = newPosition[shown]
+                }
+            }
+            p.multicamGroups![gi].reorderAngles(order)
+        }
+    }
+
+    /// Re-measures one camera against the reference and moves its footage on the timeline to match, in one undo step.
+    func resyncMulticamAngle(groupID: UUID, angle: Int) async -> Bool {
+        guard let group = project.multicamGroup(groupID), angle > 0, angle < group.angleAssetIDs.count,
+              let reference = project.asset(group.angleAssetIDs[0]), let asset = project.asset(group.angleAssetIDs[angle]) else { return false }
+        let fresh: Double
+        var confidence = 1.0
+        if let offset = await timecodeOffsets(reference, asset) {
+            fresh = offset
+        } else {
+            let results = await MulticamSync.results(for: [reference.url, asset.url])
+            guard results.count == 2, results[0].hasAudio, results[1].hasAudio else { return false }
+            fresh = results[1].offset
+            confidence = results[1].confidence
+        }
+        mutate { p in
+            guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+            let delta = fresh - p.multicamGroups![gi].syncOffsets[angle]
+            p.multicamGroups![gi].syncOffsets[angle] = fresh
+            p.multicamGroups![gi].setConfidence(confidence, for: angle)
+            p.shiftMulticamSource(groupID: groupID, angle: angle, by: delta, audio: nil)
+        }
+        return true
+    }
+
     /// Turns every segment of a multicam group into a normal clip of the angle it shows, keeping its
     /// grade, transitions and speed. Used before exporting to other apps or using effects multicam doesn't allow.
     func collapseMulticam(groupID: UUID) {

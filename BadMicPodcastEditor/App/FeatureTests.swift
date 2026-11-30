@@ -276,6 +276,33 @@ enum FeatureTests {
               "\(String(describing: tc))")
         check("timecode sync needs every angle", MulticamSync.timecodeOffsets(starts: [10, nil]) == nil)
 
+        // Angle management on a group of three: angle 3 starts 3 s before the reference and is shorter.
+        if let m = makeGroupModel(offsets: [0, 0, -3], durations: [100, 100, 60]) {
+            let (model, group) = m
+            model.switchMulticamAngle(at: 10, to: 2, scope: .videoOnly)
+            let shown = model.project.clips.first { $0.kind == .video && $0.multicamAngle == 2 }
+            check("angles: a switch to the third angle reads its media at the right time",
+                  shown.map { abs($0.start - 10) < 1e-6 && abs($0.sourceStart - 7) < 1e-6 } == true,
+                  "\(String(describing: shown))")
+
+            let thirdID = group.angleAssetIDs[2]
+            model.moveMulticamAngle(groupID: group.id, from: 2, to: 1)
+            let moved = model.project.multicamGroup(group.id)
+            check("reorder: the segment follows its camera to its new number",
+                  model.project.clips.contains { $0.kind == .video && $0.multicamAngle == 1 && $0.assetID == thirdID }
+                      && moved?.syncOffsets == [0, -3, 0],
+                  "offsets \(moved?.syncOffsets ?? [])")
+
+            let fell = model.removeMulticamAngle(groupID: group.id, angle: 1)
+            check("remove: the segments that showed it fall back to the reference",
+                  fell == 1 && model.project.clips.contains { $0.kind == .video && $0.multicamAngle == 0 && $0.start >= 10 - 1e-6 && $0.start < 63 },
+                  "fell back: \(String(describing: fell))")
+            check("remove: the group keeps its other angles", model.project.multicamGroup(group.id)?.angleAssetIDs.count == 2)
+            check("remove: the reference angle can't be removed", model.removeMulticamAngle(groupID: group.id, angle: 0) == nil)
+        } else {
+            check("angles: group built", false)
+        }
+
         // Collapse: segments keep their footage and timing as normal clips; the group goes.
         if let m = makeGroupModel(offsets: [0, 0]) {
             m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
@@ -394,18 +421,17 @@ enum FeatureTests {
     }
 
     /// A project with two linked angles (100 s and 60 s) and a multicam clip placed at 0.
-    static func makeGroupModel(offsets: [Double]) -> (EditorModel, MulticamGroup)? {
-        let first = MediaAsset(id: UUID(), path: "/nonexistent/first.mov", name: "First",
-                               kind: .video, duration: 100, width: 1920, height: 1080,
-                               fps: 30, hasAudio: true)
-        let second = MediaAsset(id: UUID(), path: "/nonexistent/second.mov", name: "Second",
-                                kind: .video, duration: 60, width: 1920, height: 1080,
-                                fps: 30, hasAudio: true)
+    static func makeGroupModel(offsets: [Double], durations: [Double] = [100, 60]) -> (EditorModel, MulticamGroup)? {
+        let assets = offsets.indices.map { i in
+            MediaAsset(id: UUID(), path: "/nonexistent/angle\(i + 1).mov", name: "Angle \(i + 1)",
+                       kind: .video, duration: durations[min(i, durations.count - 1)], width: 1920, height: 1080,
+                       fps: 30, hasAudio: true)
+        }
         var p = Project()
-        p.assets = [first, second]
-        let group = MulticamGroup(name: "Test", angleAssetIDs: [first.id, second.id],
-                                  syncOffsets: offsets, angleNames: ["First", "Second"],
-                                  syncConfidence: [1, 1])
+        p.assets = assets
+        let group = MulticamGroup(name: "Test", angleAssetIDs: assets.map(\.id),
+                                  syncOffsets: offsets, angleNames: assets.map(\.name),
+                                  syncConfidence: offsets.map { _ in 1 })
         p.multicamGroups = [group]
         let m = EditorModel()
         m.load(p, url: nil)
