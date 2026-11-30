@@ -485,7 +485,14 @@ struct MulticamAngleBar: View {
         model.renameMulticamAngle(groupID: group.id, angle: i, to: field.stringValue)
     }
 
-    private var thumbTime: Double { (model.playhead - clip.start) }
+    /// Where the playhead is on the group's common timeline. Derived from this segment's own
+    /// media time (sourceStart already includes the angle's offset and any trimming), so the
+    /// previews stay right on segments that come after a cut.
+    private var commonTime: Double {
+        let current = clip.multicamAngle ?? 0
+        let offset = group.syncOffsets.indices.contains(current) ? group.syncOffsets[current] : 0
+        return clip.sourceStart + (model.playhead - clip.start) - offset
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -493,7 +500,7 @@ struct MulticamAngleBar: View {
                 let asset = model.project.asset(group.angleAssetIDs[i])
                 VStack(spacing: 4) {
                     if let url = asset?.url {
-                        LiveAngleView(url: url, time: thumbTime + (group.syncOffsets.indices.contains(i) ? group.syncOffsets[i] : 0), isPlaying: model.isPlaying)
+                        LiveAngleView(url: url, time: commonTime + (group.syncOffsets.indices.contains(i) ? group.syncOffsets[i] : 0), isPlaying: model.isPlaying)
                             .frame(width: 128, height: 72)
                             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(i == (clip.multicamAngle ?? 0) ? Theme.accent : Theme.ink.opacity(0.1), lineWidth: i == (clip.multicamAngle ?? 0) ? 2 : 1))

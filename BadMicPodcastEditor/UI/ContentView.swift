@@ -57,6 +57,25 @@ struct ContentView: View {
         }
         .id(themes.look)
         .background(Theme.bg)
+        // Syncing a new multicam group by sound happens off the main thread; this says so.
+        .overlay {
+            if let progress = model.multicamSyncProgress {
+                VStack(spacing: 10) {
+                    ProgressView(value: min(1, max(0, progress)))
+                        .frame(width: 190)
+                    Text("Syncing angles…")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                    Text("Matching the sound of each camera.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textDim)
+                }
+                .padding(20)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .shadow(color: .black.opacity(0.25), radius: 18, y: 6)
+                .allowsHitTesting(false)
+            }
+        }
         // Files dropped anywhere the timeline or library doesn't handle them are imported.
         // It lights up the Media panel, where they go, rather than the whole window.
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in

@@ -310,13 +310,29 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     var audioSyncOffsets: [Double]?
     /// Optional display names for the angles (nil falls back to "Angle N").
     var angleNames: [String]?
+    /// How sure audio sync was per angle, 0...1 (nil for groups made before this was kept).
+    var syncConfidence: [Double]?
 
-    init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil, audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil) {
+    init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil,
+         audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil,
+         syncConfidence: [Double]? = nil) {
         self.name = name
         self.angleAssetIDs = angleAssetIDs
         self.syncOffsets = syncOffsets ?? Array(repeating: 0, count: angleAssetIDs.count)
         self.audioSyncOffsets = audioSyncOffsets ?? Array(repeating: 0, count: angleAssetIDs.count)
         self.angleNames = angleNames
+        self.syncConfidence = syncConfidence
+    }
+
+    /// The span of the common timeline this angle's file covers, in seconds.
+    func coverage(ofAngle angle: Int, assets: [UUID: MediaAsset]) -> ClosedRange<Double>? {
+        guard angle >= 0, angle < angleAssetIDs.count,
+              let asset = assets[angleAssetIDs[angle]] else { return nil }
+        let offset = syncOffsets.indices.contains(angle) ? syncOffsets[angle] : 0
+        let lower = -offset
+        let upper = asset.duration - offset
+        guard upper > lower else { return nil }
+        return lower...upper
     }
 }
 
@@ -1004,6 +1020,27 @@ extension Project {
         if captions != nil, !clips.contains(where: { $0.captioned == true }) {
             captions = nil
             captionFixes = nil
+        }
+    }
+}
+
+extension Project {
+    /// Moves the source of every clip showing `angle` (or only its sound, or only its picture) by
+    /// `seconds`. A clip that would reach before its media starts loses its head instead, so the
+    /// footage stays in step with the rest of the timeline.
+    mutating func shiftMulticamSource(groupID: UUID, angle: Int, by seconds: Double, audio: Bool?) {
+        for i in clips.indices where clips[i].multicamGroupID == groupID && (clips[i].multicamAngle ?? 0) == angle {
+            if let audio, (clips[i].kind == .audio) != audio { continue }
+            let target = clips[i].sourceStart + seconds
+            if target < 0 {
+                // Source seconds before the media start, as timeline seconds at this clip's speed.
+                let cut = min(-target / max(clips[i].speed, 1e-6), max(0, clips[i].duration - 1e-6))
+                let start = clips[i].start
+                clips[i].sourceStart = target
+                clips[i].trimHead(to: start + cut)
+            } else {
+                clips[i].sourceStart = target
+            }
         }
     }
 }

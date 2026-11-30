@@ -1,35 +1,383 @@
+import AVFoundation
 import Foundation
 
 /// Headless feature checks: `BadMic Podcast Editor --test-imports <dir>` and `--test-multicam <dir>`.
 @MainActor
 enum FeatureTests {
+    /// Set when the app was started to run checks, so nothing shows an alert or a window.
+    nonisolated(unsafe) static var isHeadless = false
+
     nonisolated static func runIfRequested() {
         let args = CommandLine.arguments
+        if args.contains(where: { $0.hasPrefix("--test-") || $0 == "--selftest" || $0 == "--bench" }) {
+            isHeadless = true
+        }
         if let i = args.firstIndex(of: "--test-imports"), args.count > i + 1 {
             let dir = URL(fileURLWithPath: args[i + 1])
             Task { @MainActor in
-                await runImports(dir)
-                exit(0)
+                let ok = await runImports(dir)
+                exit(ok ? 0 : 1)
             }
             return
         }
         if let i = args.firstIndex(of: "--test-multicam"), args.count > i + 1 {
             let dir = URL(fileURLWithPath: args[i + 1])
             Task { @MainActor in
-                await runMulticam(dir)
-                exit(0)
+                let ok = await runMulticam(dir)
+                exit(ok ? 0 : 1)
             }
             return
         }
     }
 
-    static func runImports(_ dir: URL) async {
-        // Stubs: filled in by Prompts 1 and 2.
+    // MARK: Imports
+
+    static func runImports(_ dir: URL) async -> Bool {
+        // Stubs: filled in by the import prompts.
         print("PASS imports (stub)")
+        return true
     }
 
-    static func runMulticam(_ dir: URL) async {
-        // Stubs: filled in by Prompts 3, 5 and 6.
-        print("PASS multicam (stub)")
+    // MARK: Multicam
+
+    static func runMulticam(_ dir: URL) async -> Bool {
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+            if ok {
+                print("PASS \(name)")
+            } else {
+                failures += 1
+                print("FAIL \(name): \(detail())")
+            }
+        }
+
+        let fm = FileManager.default
+        let root = dir.appendingPathComponent("generated-multicam", isDirectory: true)
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // Fixtures are generated once and reused. They hold no absolute paths.
+        let base = Self.burstSignal(seconds: 110, seed: 11, start: 2.0, spacing: 6.5)
+        let ref = root.appendingPathComponent("ref-8k.wav")
+        let plus2 = root.appendingPathComponent("late-2s.wav")
+        let minus3 = root.appendingPathComponent("early-3s.wav")
+        let plus95 = root.appendingPathComponent("late-95s.wav")
+        let unrelated = root.appendingPathComponent("unrelated.wav")
+        let noAudio = root.appendingPathComponent("no-audio.mov")
+        let longRef = root.appendingPathComponent("long-ref-15min.wav")
+        let lateAngle = root.appendingPathComponent("starts-at-10min.wav")
+
+        let silence = { (seconds: Double) -> [Float] in
+            [Float](repeating: 0, count: Int(seconds * MulticamSync.rate))
+        }
+        do {
+            if !fm.fileExists(atPath: ref.path) {
+                try Self.writeWAV(base, to: ref)
+                try Self.writeWAV(silence(2) + base, to: plus2)
+                try Self.writeWAV(Array(base.dropFirst(Int(3 * MulticamSync.rate))), to: minus3)
+                try Self.writeWAV(silence(95) + base, to: plus95)
+                try Self.writeWAV(Self.randomBursts(seconds: 110, seed: 99), to: unrelated)
+            }
+            if !fm.fileExists(atPath: longRef.path) {
+                let long = Self.burstSignal(seconds: 900, seed: 23, start: 1.0, spacing: 7.1)
+                try Self.writeWAV(long, to: longRef)
+                // Starts 10 minutes into the reference: its first sample is the reference at 600 s.
+                let from = Int(600 * MulticamSync.rate)
+                try Self.writeWAV(Array(long[from..<(from + Int(120 * MulticamSync.rate))]), to: lateAngle)
+            }
+        } catch {
+            check("write multicam fixtures", false, "\(error)")
+            return false
+        }
+        if !fm.fileExists(atPath: noAudio.path) {
+            let made = await Self.writeSilentMovie(to: noAudio, seconds: 2)
+            check("write video-only fixture", made, "AVAssetWriter failed")
+        }
+
+        let urls = [ref, plus2, minus3, plus95, noAudio, unrelated]
+        let started = Date()
+        let results = await MulticamSync.results(for: urls)
+        let elapsed = Date().timeIntervalSince(started)
+
+        check("same number of results as angles", results.count == urls.count, "\(results.count)")
+        guard results.count == urls.count else { return false }
+
+        check("angle 0 is the reference at 0", results[0].hasAudio && abs(results[0].offset) < 0.005,
+              "offset \(results[0].offset)")
+        check("+2 s starts 2 s later in its file", abs(results[1].offset - 2) < 0.02,
+              "got \(results[1].offset)")
+        check("-3 s starts 3 s earlier in its file", abs(results[2].offset + 3) < 0.02,
+              "got \(results[2].offset)")
+        check("+95 s is found, not capped at 10 s", abs(results[3].offset - 95) < 0.05,
+              "got \(results[3].offset)")
+        check("missing audio is reported", !results[4].hasAudio, "hasAudio true")
+        check("unrelated files get low confidence", results[5].confidence < 0.35,
+              "confidence \(results[5].confidence)")
+        check("matching files are confident", results[1].confidence >= MulticamSync.goodConfidence,
+              "confidence \(results[1].confidence)")
+        check("sync is quick", elapsed < 20, "took \(String(format: "%.1f", elapsed)) s")
+
+        // Applying the offsets must actually put the sound in the same place: compare one burst.
+        let off = results[1].offset
+        if let a = try? Self.readWAV(ref), let b = try? Self.readWAV(plus2) {
+            let i = Int(2.1 * MulticamSync.rate)
+            let j = Int(Double(i) + off * MulticamSync.rate)
+            let ok = j >= 0 && j < b.count && i < a.count && abs(Double(a[i]) - Double(b[j])) < 0.02
+            check("offset lines the sound up", ok, "sample \(i) vs \(j)")
+        } else {
+            check("offset lines the sound up", false, "couldn't read back fixtures")
+        }
+
+        // An angle that starts 10 minutes into a 15-minute reference must be found.
+        let late = await MulticamSync.results(for: [longRef, lateAngle])
+        if late.count == 2 {
+            check("angle starting 10 min in is found", abs(late[1].offset + 600) < 0.05,
+                  "got \(late[1].offset)")
+            check("late angle is confident", late[1].confidence >= MulticamSync.goodConfidence,
+                  "confidence \(late[1].confidence)")
+        } else {
+            check("angle starting 10 min in is found", false, "no results")
+        }
+
+        checkMulticamPlacement(check)
+        return failures == 0
+    }
+
+    /// Placement, switching and nudging on a model built from two angles with known offsets.
+    /// Angle 0 is 100 s; angle 1 is 60 s. Times are common-timeline seconds from the clip start.
+    static func checkMulticamPlacement(_ check: (String, Bool, @autoclosure () -> String) -> Void) {
+        // Angle 1 is 5 s behind angle 0 in the common timeline (its media is 5 s early).
+        if let m = makeGroupModel(offsets: [0, -5]) {
+            let (model, group) = m
+            let videos = model.project.clips.filter { $0.kind == .video }
+            let audios = model.project.clips.filter { $0.kind == .audio }
+            check("placement: clip follows angle 0's length",
+                  videos.count == 1 && abs((videos.first?.duration ?? 0) - 100) < 0.05
+                      && abs(videos.first?.sourceStart ?? -1) < 1e-6,
+                  "\(videos.count) video, duration \(videos.first?.duration ?? -1), source \(videos.first?.sourceStart ?? -1)")
+            check("placement: audio is tagged with its multicam group",
+                  audios.count == 1 && audios[0].multicamGroupID == group.id && audios[0].multicamAngle == 0,
+                  "audio tags \(audios.first?.multicamGroupID != nil) \(audios.first?.multicamAngle ?? -1)")
+            check("placement: playhead lookup finds the picture, not the sound",
+                  model.multicamClipAtPlayhead?.kind == .video,
+                  "found \(String(describing: model.multicamClipAtPlayhead?.kind))")
+
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let video = model.project.clips.filter { $0.kind == .video }.sorted { $0.start < $1.start }
+            check("switch: the past keeps angle 0",
+                  video.count == 3 && video[0].multicamAngle == 0 && abs(video[0].end - 10) < 1e-6
+                      && abs(video[0].sourceStart) < 1e-6,
+                  "\(video.count) video clips")
+            // Angle 1 media time = common time + offset: 10 - 5 = 5.
+            check("switch: picture source follows the angle's sync",
+                  video.count == 3 && video[1].multicamAngle == 1 && abs(video[1].start - 10) < 1e-6
+                      && abs(video[1].sourceStart - 5) < 1e-6,
+                  "angle \(video.count > 1 ? video[1].multicamAngle ?? -1 : -1), source \(video.count > 1 ? video[1].sourceStart : -1)")
+            let switchedAudio = model.project.clips.first { $0.kind == .audio && $0.multicamAngle == 1 }
+            check("switch: sound source follows the same sync",
+                  switchedAudio.map { abs($0.start - 10) < 1e-6 && abs($0.sourceStart - 5) < 1e-6 } == true,
+                  "sound \(switchedAudio.map { "\($0.start) src \($0.sourceStart)" } ?? "missing")")
+
+            model.undo()
+            check("switch: one undo takes the whole switch back",
+                  model.project.clips.filter { $0.kind == .video }.count == 1
+                      && model.project.clips.first { $0.kind == .video }?.multicamAngle == 0,
+                  "\(model.project.clips.filter { $0.kind == .video }.count) video clips")
+        } else {
+            check("placement: model built", false, "could not build the test model")
+        }
+
+        // Sound is positioned by audio sync too: with equal offsets the sound lands at 10.
+        if let m = makeGroupModel(offsets: [0, 0]) {
+            m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let sound = m.0.project.clips.first { $0.kind == .audio && $0.multicamAngle == 1 }
+            check("switch: sound source is 10 when the angles share a sync",
+                  sound.map { abs($0.start - 10) < 1e-6 && abs($0.sourceStart - 10) < 1e-6 } == true,
+                  "sound \(sound.map { "\($0.start) src \($0.sourceStart)" } ?? "missing")")
+        }
+
+        // Nudging an angle earlier than its media start trims the clip's head, picture and sound.
+        if let m = makeGroupModel(offsets: [0, 0]) {
+            m.0.nudgeMulticamOffset(groupID: m.1.id, angle: 0, by: -2)
+            let video = m.0.project.clips.first { $0.kind == .video }
+            let sound = m.0.project.clips.first { $0.kind == .audio }
+            check("nudge: picture head trimmed when it would start before its media",
+                  video.map { abs($0.start - 2) < 1e-6 && abs($0.sourceStart) < 1e-6 && abs($0.duration - 98) < 1e-6 } == true,
+                  "video \(video.map { "\($0.start) src \($0.sourceStart) dur \($0.duration)" } ?? "missing")")
+            check("nudge: sound head trimmed with the picture",
+                  sound.map { abs($0.start - 2) < 1e-6 && abs($0.sourceStart) < 1e-6 } == true,
+                  "sound \(sound.map { "\($0.start) src \($0.sourceStart)" } ?? "missing")")
+        }
+
+        // Nudging the picture also moves that angle's sound, and an audio nudge moves only the sound.
+        if let m = makeGroupModel(offsets: [0, 0]) {
+            m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let groupID = m.1.id
+            m.0.nudgeMulticamOffset(groupID: groupID, angle: 1, by: 1)
+            let picture = m.0.project.clips.first { $0.kind == .video && $0.multicamAngle == 1 }
+            let sound = m.0.project.clips.first { $0.kind == .audio && $0.multicamAngle == 1 }
+            check("nudge: picture nudge moves the linked sound too",
+                  picture.map { abs($0.sourceStart - 11) < 1e-6 } == true
+                      && sound.map { abs($0.sourceStart - 11) < 1e-6 } == true,
+                  "picture \(picture?.sourceStart ?? -1), sound \(sound?.sourceStart ?? -1)")
+            m.0.nudgeMulticamAudioOffset(groupID: groupID, angle: 1, by: 0.5)
+            let picture2 = m.0.project.clips.first { $0.kind == .video && $0.multicamAngle == 1 }
+            let sound2 = m.0.project.clips.first { $0.kind == .audio && $0.multicamAngle == 1 }
+            check("nudge: audio nudge moves only the sound",
+                  picture2.map { abs($0.sourceStart - 11) < 1e-6 } == true
+                      && sound2.map { abs($0.sourceStart - 11.5) < 1e-6 } == true,
+                  "picture \(picture2?.sourceStart ?? -1), sound \(sound2?.sourceStart ?? -1)")
+        }
+
+        // A switch to an angle that starts later never shows black: the cut waits for its footage.
+        if let m = makeGroupModel(offsets: [0, -50]) {
+            m.0.seek(to: 10)
+            m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoOnly)
+            let video = m.0.project.clips.filter { $0.kind == .video }.sorted { $0.start < $1.start }
+            check("switch: no black before the new angle's footage starts",
+                  video.count == 2 && video[1].multicamAngle == 1 && abs(video[1].start - 50) < 1e-6
+                      && abs(video[1].sourceStart) < 1e-6 && abs(video[1].end - 100) < 1e-6,
+                  video.map { "\($0.multicamAngle ?? -1)@\($0.start)-\($0.end) src \($0.sourceStart)" }.joined(separator: ", "))
+        }
+    }
+
+    /// A project with two linked angles (100 s and 60 s) and a multicam clip placed at 0.
+    static func makeGroupModel(offsets: [Double]) -> (EditorModel, MulticamGroup)? {
+        let first = MediaAsset(id: UUID(), path: "/nonexistent/first.mov", name: "First",
+                               kind: .video, duration: 100, width: 1920, height: 1080,
+                               fps: 30, hasAudio: true)
+        let second = MediaAsset(id: UUID(), path: "/nonexistent/second.mov", name: "Second",
+                                kind: .video, duration: 60, width: 1920, height: 1080,
+                                fps: 30, hasAudio: true)
+        var p = Project()
+        p.assets = [first, second]
+        let group = MulticamGroup(name: "Test", angleAssetIDs: [first.id, second.id],
+                                  syncOffsets: offsets, angleNames: ["First", "Second"],
+                                  syncConfidence: [1, 1])
+        p.multicamGroups = [group]
+        let m = EditorModel()
+        m.load(p, url: nil)
+        m.seek(to: 0)
+        m.addMulticamAtPlayhead(group.id)
+        return (m, group)
+    }
+
+    // MARK: Fixtures
+
+    /// Mostly quiet, with short loud bursts: the same performance recorded by another mic.
+    static func burstSignal(seconds: Double, seed: UInt64, start: Double, spacing: Double) -> [Float] {
+        let rate = MulticamSync.rate
+        var out = [Float](repeating: 0, count: Int(seconds * rate))
+        var state = seed
+        func next() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(Int32(truncatingIfNeeded: state >> 33) % 32768) / 32768
+        }
+        var t = start
+        var turn = 0
+        while t + 0.4 < seconds {
+            let begin = Int(t * rate)
+            let length = Int(0.35 * rate)
+            for k in 0..<length {
+                let fade = min(1, min(Double(k) / 80, Double(length - k) / 80))
+                out[begin + k] += Float(fade) * next() * 0.6
+            }
+            turn += 1
+            t += spacing + Double(turn % 3) * 0.7
+        }
+        // A quiet room, so the silent parts aren't pure zeros.
+        for i in out.indices { out[i] += next() * 0.004 }
+        return out
+    }
+
+    /// Bursts at irregular times and lengths: a different recording, not a copy with a new offset.
+    static func randomBursts(seconds: Double, seed: UInt64) -> [Float] {
+        let rate = MulticamSync.rate
+        var out = [Float](repeating: 0, count: Int(seconds * rate))
+        var state = seed
+        func next() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(Int32(truncatingIfNeeded: state >> 33) % 32768) / 32768
+        }
+        var t = 0.0
+        while t < seconds - 1 {
+            t += Double(abs(next())) * 3 + 0.3
+            let length = Double(0.2 + abs(next()) * 0.8)
+            let begin = Int(t * rate)
+            for k in 0..<Int(length * rate) where begin + k < out.count {
+                out[begin + k] += next() * 0.6
+            }
+        }
+        for i in out.indices { out[i] += next() * 0.004 }
+        return out
+    }
+
+    static func writeWAV(_ samples: [Float], to url: URL) throws {
+        let rate = Int(MulticamSync.rate)
+        var header = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; header.append(Data(bytes: &x, count: 2)) }
+        let bytes = UInt32(samples.count * 2)
+        header.append("RIFF".data(using: .ascii)!)
+        u32(36 + bytes)
+        header.append("WAVEfmt ".data(using: .ascii)!)
+        u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+        header.append("data".data(using: .ascii)!)
+        u32(bytes)
+        var body = [Int16](repeating: 0, count: samples.count)
+        for i in samples.indices {
+            body[i] = Int16(max(-1, min(1, samples[i])) * 32767).littleEndian
+        }
+        var data = header
+        body.withUnsafeBytes { data.append(contentsOf: $0) }
+        try data.write(to: url)
+    }
+
+    static func readWAV(_ url: URL) throws -> [Float] {
+        let data = try Data(contentsOf: url)
+        guard data.count > 44 else { return [] }
+        return stride(from: 44, to: data.count - 1, by: 2).map { i in
+            let v = Int16(data[i]) | (Int16(data[i + 1]) << 8)
+            return Float(v) / 32767
+        }
+    }
+
+    /// A movie with picture and no audio, for the "no audio" case.
+    static func writeSilentMovie(to url: URL, seconds: Double) async -> Bool {
+        try? FileManager.default.removeItem(at: url)
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return false }
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 320,
+            AVVideoHeightKey: 240
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 320,
+                kCVPixelBufferHeightKey as String: 240
+            ])
+        guard writer.canAdd(input) else { return false }
+        writer.add(input)
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+        let frames = max(1, Int(seconds * 30))
+        for frame in 0..<frames {
+            while !input.isReadyForMoreMediaData { try? await Task.sleep(nanoseconds: 2_000_000) }
+            guard let pool = adaptor.pixelBufferPool else { return false }
+            var buffer: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
+                  let pixel = buffer else { return false }
+            CVPixelBufferLockBaseAddress(pixel, [])
+            memset(CVPixelBufferGetBaseAddress(pixel), 0, CVPixelBufferGetDataSize(pixel))
+            CVPixelBufferUnlockBaseAddress(pixel, [])
+            let time = CMTime(value: CMTimeValue(frame), timescale: 30)
+            guard adaptor.append(pixel, withPresentationTime: time) else { return false }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        return writer.status == .completed
     }
 }

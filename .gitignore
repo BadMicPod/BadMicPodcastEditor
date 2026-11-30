@@ -15,4 +15,6 @@ claude_desktop_config.json
 *.p12
 *.key
 secrets*
+# Generated test media (FeatureTests writes these on demand)
+Tests/Fixtures/generated-*/
 dist/

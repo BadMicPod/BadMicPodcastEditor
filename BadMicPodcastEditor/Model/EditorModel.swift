@@ -155,6 +155,8 @@ final class EditorModel: ObservableObject {
     @Published private(set) var viewerOnly = false
     @Published private(set) var importCount = 0
     @Published var importError: String?
+    /// 0...1 while a multicam group is being synced by sound; nil when idle.
+    @Published var multicamSyncProgress: Double?
 
     let view = TimelineViewState()
     let clock = Clock()
@@ -1925,7 +1927,7 @@ final class EditorModel: ObservableObject {
     /// The multicam clip under the playhead, if any (prefers the selected one).
     var multicamClipAtPlayhead: Clip? {
         let t = playhead
-        let candidates = project.clips.filter { $0.isMulticam && $0.start < t + 1e-6 && $0.end > t - 1e-6 }
+        let candidates = project.clips.filter { $0.isMulticam && $0.kind != .audio && $0.start < t + 1e-6 && $0.end > t - 1e-6 }
         if let sel = candidates.first(where: { selection.contains($0.id) }) { return sel }
         return candidates.first
     }
@@ -1933,14 +1935,50 @@ final class EditorModel: ObservableObject {
     func createMulticamGroup(from ids: [UUID]) async -> UUID? {
         let assets = ids.compactMap { project.asset($0) }.filter { $0.kind == .video }
         guard assets.count >= 2 else { return nil }
-        let urls = assets.map { URL(fileURLWithPath: $0.path) }
-        let offs = await MulticamSync.offsets(for: urls)
-        let group = MulticamGroup(name: "Multicam", angleAssetIDs: assets.map(\.id), syncOffsets: offs, angleNames: assets.map(\.name))
+        let urls = assets.map(\.url)
+        multicamSyncProgress = 0
+        let results = await MulticamSync.results(for: urls) { [weak self] fraction in
+            Task { @MainActor in
+                // Ignore a late update that arrives after the overlay has been dismissed.
+                guard let self, self.multicamSyncProgress != nil else { return }
+                self.multicamSyncProgress = fraction
+            }
+        }
+        multicamSyncProgress = nil
+        let group = MulticamGroup(name: "Multicam",
+                                  angleAssetIDs: assets.map(\.id),
+                                  syncOffsets: results.map(\.offset),
+                                  angleNames: assets.map(\.name),
+                                  syncConfidence: results.map(\.confidence))
         mutate { p in
             if p.multicamGroups == nil { p.multicamGroups = [] }
             p.multicamGroups?.append(group)
         }
+        warnAboutMulticamSync(group: group, results: results, assets: assets)
         return group.id
+    }
+
+    /// Names the angles that couldn't be lined up, so the editor knows to nudge them.
+    private func warnAboutMulticamSync(group: MulticamGroup, results: [MulticamSyncResult], assets: [MediaAsset]) {
+        var lines: [String] = []
+        for (i, asset) in assets.enumerated() {
+            let stored = group.angleNames.flatMap { i < $0.count ? $0[i] : nil }
+            let name = (stored?.isEmpty == false ? stored : nil) ?? "Angle \(i + 1)"
+            guard i < results.count else { continue }
+            if !results[i].hasAudio {
+                lines.append(asset.hasAudio
+                             ? "\(name): its sound couldn't be read — sync it by hand."
+                             : "\(name): no audio — sync it by hand.")
+            } else if i > 0, results[i].confidence < MulticamSync.goodConfidence {
+                lines.append("\(name): low confidence (\(Int((results[i].confidence * 100).rounded()))%). Check a cut and nudge if it's out.")
+            }
+        }
+        guard !lines.isEmpty, !FeatureTests.isHeadless else { return }
+        let alert = BadMicAlert()
+        alert.messageText = lines.count == 1 ? "Multicam synced with a warning" : "Multicam synced with warnings"
+        alert.informativeText = lines.joined(separator: "\n")
+            + "\n\nUse the nudge menu on an angle in the viewer to line it up by hand."
+        alert.runModal()
     }
 
     func createMulticamFromSelection() {
@@ -1956,21 +1994,31 @@ final class EditorModel: ObservableObject {
     func addMulticamAtPlayhead(_ groupID: UUID) {
         guard let group = project.multicamGroup(groupID), !group.angleAssetIDs.isEmpty else { return }
         guard let firstAsset = project.asset(group.angleAssetIDs[0]) else { return }
-        let dur = max(1 / project.fps, floor((firstAsset.duration - group.syncOffsets[0]) * project.fps) / project.fps)
+        // Angle 0 sets the clip's length. Switching refuses where another angle has no footage,
+        // so the clip can't show black. `lower` is where in angle 0's media the clip starts, chosen
+        // so no source time is negative (picture or sound).
+        let offset0 = group.syncOffsets.first ?? 0
+        let audio0 = group.audioSyncOffsets?.first ?? 0
+        let lower = max(0, -offset0, -(offset0 + audio0))
+        let upper = firstAsset.duration - offset0
+        guard upper > lower else { return }
+        let dur = max(1 / project.fps, floor((upper - lower) * project.fps) / project.fps)
         let start = playhead
         let vTrack = project.freeTrack(.video, start: start, duration: dur) ?? TrackToken.newVideo
         let aTrack = project.freeTrack(.audio, start: start, duration: dur) ?? TrackToken.newAudio
         var v = Clip(trackID: vTrack, kind: .video, assetID: group.angleAssetIDs[0], start: start, duration: dur)
         v.multicamGroupID = groupID
         v.multicamAngle = 0
-        v.sourceStart = group.syncOffsets[0]
+        v.sourceStart = offset0 + lower
         var clips: [Clip] = [v]
         if firstAsset.hasAudio {
             let link = UUID()
             v.linkID = link
             var au = Clip(trackID: aTrack, kind: .audio, assetID: group.angleAssetIDs[0], start: start, duration: dur)
             au.linkID = link
-            au.sourceStart = group.syncOffsets[0] + (group.audioSyncOffsets?[0] ?? 0)
+            au.multicamGroupID = groupID
+            au.multicamAngle = 0
+            au.sourceStart = offset0 + audio0 + lower
             clips = [v, au]
         }
         insert(clips)
@@ -1981,6 +2029,8 @@ final class EditorModel: ObservableObject {
             guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
             guard angle >= 0, angle < (p.multicamGroups![gi].syncOffsets.count) else { return }
             p.multicamGroups![gi].syncOffsets[angle] += seconds
+            // Segments already using this angle move with it, picture and sound, so the nudge shows at once.
+            p.shiftMulticamSource(groupID: groupID, angle: angle, by: seconds, audio: nil)
         }
     }
 
@@ -1992,6 +2042,7 @@ final class EditorModel: ObservableObject {
             }
             guard angle >= 0, angle < (p.multicamGroups![gi].audioSyncOffsets?.count ?? 0) else { return }
             p.multicamGroups![gi].audioSyncOffsets![angle] += seconds
+            p.shiftMulticamSource(groupID: groupID, angle: angle, by: seconds, audio: true)
         }
     }
 
@@ -2018,39 +2069,65 @@ final class EditorModel: ObservableObject {
         // Switching must only change the part from the playhead forward, never the footage before it.
         // If the playhead sits at (or past) the end of the clip there is nothing forward to change.
         guard t < c.end - 1.0 / fps else { return }
-        if t > c.start + 1.0 / fps {
-            split(clip: clipID, at: t)
-        }
-        // The segment that starts at (or after) the playhead — the forward part.
-        let seg = project.clips.first { clip in
-            clip.isMulticam && clip.multicamGroupID == c.multicamGroupID
-                && clip.start >= t - 1.0 / fps && clip.end > t - 1e-6
-        } ?? project.clips.first { clip in
-            clip.isMulticam && clip.multicamGroupID == c.multicamGroupID
-                && clip.start <= t + 1e-6 && clip.end > t - 1e-6
-        }
-        guard let segID = seg?.id else { return }
-        let oldOffset = group.syncOffsets[curAngle]
+
+        // Only switch where the new angle actually has footage. Its coverage is worked out in
+        // timeline time from this segment's own sourceStart, so cuts after earlier switches
+        // keep working. Parts the new angle doesn't cover keep the old one: no black frames.
+        let oldOffset = group.syncOffsets.indices.contains(curAngle) ? group.syncOffsets[curAngle] : 0
         let newOffset = group.syncOffsets[angle]
-        let newAsset = group.angleAssetIDs[angle]
-        let newHasAudio = self.project.asset(newAsset)?.hasAudio ?? false
-        mutate { p in
-            if scope != .audioOnly {
-                guard let i = p.clips.firstIndex(where: { $0.id == segID }) else { return }
-                p.clips[i].multicamAngle = angle
-                p.clips[i].assetID = newAsset
-                p.clips[i].sourceStart = p.clips[i].sourceStart - oldOffset + newOffset
+        let assets = Dictionary(uniqueKeysWithValues: project.assets.map { ($0.id, $0) })
+        guard let newAssetInfo = assets[group.angleAssetIDs[angle]] else { return }
+        let coverageLower = c.start - c.sourceStart + oldOffset - newOffset
+        let from = max(t, coverageLower)
+        let to = min(c.end, coverageLower + newAssetInfo.duration)
+        guard to - from >= 1.0 / fps else {
+            if !FeatureTests.isHeadless {
+                let alert = BadMicAlert()
+                alert.messageText = "That angle has no footage here"
+                alert.informativeText = "Its recording doesn't reach this part of the multicam clip, so the switch can't be made. The old angle stays."
+                alert.runModal()
             }
-            if scope != .videoOnly && newHasAudio {
-                // The linked audio clip follows the switched angle.
-                let linkID = p.clips.first(where: { $0.id == segID })?.linkID
-                    ?? (p.clips.first { $0.isMulticam && $0.multicamGroupID == c.multicamGroupID && $0.start <= t + 1e-6 && $0.end > t - 1e-6 })?.linkID
-                if let link = linkID,
-                   let j = p.clips.firstIndex(where: { $0.kind == .audio && $0.linkID == link && $0.start <= t + 1e-6 && $0.end > t - 1e-6 }) {
-                    p.clips[j].assetID = newAsset
-                    let oldAudioOffset = group.audioSyncOffsets?[curAngle] ?? 0
-                    let newAudioOffset = group.audioSyncOffsets?[angle] ?? 0
-                    p.clips[j].sourceStart = p.clips[j].sourceStart - oldAudioOffset + newAudioOffset
+            return
+        }
+
+        let oldAudioOffset = group.audioSyncOffsets?[curAngle] ?? 0
+        let newAudioOffset = group.audioSyncOffsets?[angle] ?? 0
+        let newAsset = group.angleAssetIDs[angle]
+        let newHasAudio = assets[newAsset]?.hasAudio ?? false
+
+        // Split at the edges and change the middle in ONE mutate, so one undo takes it all back.
+        mutate { p in
+            guard let original = p.clips.first(where: { $0.id == clipID }) else { return }
+            let editable = p.linked([clipID]).filter { id in
+                guard let clip = p.clips.first(where: { $0.id == id }) else { return false }
+                switch scope {
+                case .videoOnly: return clip.kind != .audio
+                case .audioOnly: return clip.kind == .audio
+                case .videoAndAudio: return true
+                }
+            }
+            guard !editable.isEmpty else { return }
+            var middle: Set<UUID>
+            if from > original.start + 0.5 / fps {
+                middle = p.split(ids: editable, at: from)
+            } else {
+                middle = editable
+            }
+            guard !middle.isEmpty else { return }
+            if to < original.end - 0.5 / fps {
+                _ = p.split(ids: middle, at: to)
+            }
+            for i in p.clips.indices where middle.contains(p.clips[i].id) {
+                if p.clips[i].kind == .audio {
+                    guard scope != .videoOnly, newHasAudio else { continue }
+                    p.clips[i].assetID = newAsset
+                    p.clips[i].multicamAngle = angle
+                    p.clips[i].sourceStart = max(0, p.clips[i].sourceStart - (oldOffset + oldAudioOffset) + (newOffset + newAudioOffset))
+                } else {
+                    guard scope != .audioOnly else { continue }
+                    p.clips[i].assetID = newAsset
+                    p.clips[i].multicamAngle = angle
+                    p.clips[i].sourceStart = max(0, p.clips[i].sourceStart - oldOffset + newOffset)
                 }
             }
         }
