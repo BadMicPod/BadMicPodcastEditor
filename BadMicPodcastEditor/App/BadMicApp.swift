@@ -206,6 +206,7 @@ struct BadMicApp: App {
         Self.carryOverFromCutAndPlay()
         SelfTest.runIfRequested()
         FormatCheck.runIfRequested()
+        FeatureTests.runIfRequested()
     }
 
     /// The app used to be called Cut and Play. Its settings and its Application Support folder
