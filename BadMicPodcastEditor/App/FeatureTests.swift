@@ -379,6 +379,14 @@ enum FeatureTests {
             model.undo()
             check("edits: undo restores the edit list", editSummary(model, group.id) == ["0.0+100.0 v0 a[0]"])
             model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let before = editSummary(model, group.id)
+            // Moving the whole multicam clip five seconds later on the timeline must not touch its angle edits.
+            model.mutate { p in
+                for i in p.clips.indices where p.clips[i].multicamGroupID == group.id { p.clips[i].start += 5 }
+            }
+            check("edits: moving the clip on the timeline leaves the angle edits alone",
+                  editSummary(model, group.id) == before && before == ["0.0+10.0 v0 a[0]", "10.0+50.0 v1 a[1]", "60.0+40.0 v0 a[0]"],
+                  "\(editSummary(model, group.id))")
             let encoder = JSONEncoder()
             if let data = try? encoder.encode(model.project),
                let back = try? JSONDecoder().decode(Project.self, from: data) {

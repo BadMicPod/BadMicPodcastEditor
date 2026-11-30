@@ -1059,6 +1059,7 @@ extension Project {
 }
 
 /// One stretch of a multicam clip that shows one picture angle and plays one set of sound angles.
+/// `start` is in the multicam clip's own time, so moving or trimming the clip on the timeline leaves it alone.
 struct MulticamEdit: Codable, Hashable {
     var start: Double
     var duration: Double
@@ -1083,6 +1084,8 @@ extension Project {
         var edits: [MulticamEdit] = []
         for piece in pictures {
             let angle = piece.multicamAngle ?? 0
+            // The group's own time: where this piece sits in the multicam clip, not on the timeline.
+            let groupStart = piece.sourceStart - (g.syncOffsets.indices.contains(angle) ? g.syncOffsets[angle] : 0)
             let middle = piece.start + piece.duration / 2
             let audio: [Int]
             if g.allAngleAudio == true {
@@ -1092,12 +1095,12 @@ extension Project {
                 // Groups from before separate sound: the sound follows the picture.
                 audio = [angle]
             }
-            if var last = edits.last, abs(last.start + last.duration - piece.start) < 1e-6,
+            if var last = edits.last, abs(last.start + last.duration - groupStart) < 1e-6,
                last.videoAngle == angle, last.audioAngles == audio {
                 last.duration += piece.duration
                 edits[edits.count - 1] = last
             } else {
-                edits.append(MulticamEdit(start: piece.start, duration: piece.duration, videoAngle: angle, audioAngles: audio))
+                edits.append(MulticamEdit(start: groupStart, duration: piece.duration, videoAngle: angle, audioAngles: audio))
             }
         }
         return edits
