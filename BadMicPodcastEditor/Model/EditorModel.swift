@@ -1692,8 +1692,20 @@ final class EditorModel: ObservableObject {
             if !ok {
                 let a = BadMicAlert()
                 a.messageText = "Couldn't import that edit XML"
-                a.informativeText = "It may use a structure this version doesn't understand yet."
+                a.informativeText = FCPXMLImporter.lastError ?? PremiereXMLImporter.lastError ?? "It may use a structure this version doesn't understand yet."
                 a.runModal()
+            } else if !FCPXMLImporter.missingFiles.isEmpty {
+                let a = BadMicAlert()
+                a.messageText = "Some media couldn't be found"
+                a.informativeText = FCPXMLImporter.missingFiles.joined(separator: ", ")
+                a.runModal()
+                FCPXMLImporter.missingFiles = []
+            } else if !PremiereXMLImporter.missingFiles.isEmpty {
+                let a = BadMicAlert()
+                a.messageText = "Some media couldn't be found"
+                a.informativeText = PremiereXMLImporter.missingFiles.joined(separator: ", ")
+                a.runModal()
+                PremiereXMLImporter.missingFiles = []
             }
         }
     }

@@ -3,20 +3,26 @@ import Foundation
 /// Imports a Premiere (xmeml) edit into a project: media, cuts and timing.
 @MainActor
 enum PremiereXMLImporter {
+    static var lastError: String?
+    static var missingFiles: [String] = []
     static func importProject(from url: URL, model: EditorModel) async -> Bool {
-        guard let data = try? Data(contentsOf: url) else { return false }
+        guard let data = try? Data(contentsOf: url) else { lastError = "Couldn't read the file."; return false }
+        lastError = nil
         let parser = Parser()
         let xml = XMLParser(data: data)
         xml.delegate = parser
         xml.parse()
-        guard let parsed = parser.result else { return false }
+        if let e = xml.parserError { lastError = e.localizedDescription; return false }
+        guard let parsed = parser.result else { lastError = "The XML couldn't be parsed."; return false }
 
         var assetMap: [String: MediaAsset] = [:]
+        var missing: [String] = []
         for (aid, info) in parsed.assets {
             let fileURL = URL(string: info.src) ?? URL(fileURLWithPath: info.src)
             if let asset = await model.media.importFile(fileURL) {
                 assetMap[aid] = asset
             } else {
+                missing.append(fileURL.lastPathComponent)
                 let asset = MediaAsset(id: UUID(), path: fileURL.path, name: info.name, kind: info.hasVideo ? .video : .audio,
                                       duration: info.duration, width: parsed.width, height: parsed.height, fps: parsed.fps, hasAudio: info.hasAudio)
                 assetMap[aid] = asset
@@ -66,6 +72,7 @@ enum PremiereXMLImporter {
             }
         }
 
+        if !missing.isEmpty { PremiereXMLImporter.missingFiles = missing }
         model.load(project, url: nil)
         model.markDirty()
         return true
@@ -252,6 +259,11 @@ enum PremiereXMLImporter {
             }
             text = ""
             if !stack.isEmpty { stack.removeLast() }
+        }
+
+        func parserDidEndDocument(_ parser: XMLParser) {
+            if parser.parserError != nil { result = nil }
+            else { result = parsed }
         }
     }
 }
