@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.10">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p30" frameDuration="100/3000s" width="1920" height="1080"/>
+        <asset id="r2" name="cam-a" start="0s" duration="12s" hasVideo="1" hasAudio="0" format="r1">
+            <media-rep kind="original-media" src="../generated-fcpxml/cam-a.mov"/>
+        </asset>
+        <asset id="r3" name="cam-b" start="0s" duration="12s" hasVideo="1" hasAudio="0" format="r1">
+            <media-rep kind="original-media" src="../generated-fcpxml/cam-b.mov"/>
+        </asset>
+        <media id="r4" name="Interview">
+            <multicam format="r1">
+                <mc-angle name="Cam A" angleID="a1">
+                    <asset-clip ref="r2" name="cam-a" offset="0s" start="0s" duration="10s"/>
+                </mc-angle>
+                <mc-angle name="Cam B" angleID="a2">
+                    <asset-clip ref="r3" name="cam-b" offset="0s" start="0s" duration="10s"/>
+                </mc-angle>
+            </multicam>
+        </media>
+    </resources>
+    <library>
+        <event name="Episode">
+            <project name="Multicam">
+                <sequence format="r1" duration="4s">
+                    <spine>
+                        <mc-clip ref="r4" name="Interview" offset="0s" start="1s" duration="4s">
+                            <mc-source angleID="a2" srcEnable="all"/>
+                            <mc-source angleID="a1" srcEnable="audio"/>
+                        </mc-clip>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>

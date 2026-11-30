@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.10">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p5994" frameDuration="1001/60000s" width="1920" height="1080"/>
+        <asset id="r2" name="cam-a" start="0s" duration="12s" hasVideo="1" hasAudio="0" format="r1">
+            <media-rep kind="original-media" src="../generated-fcpxml/cam-a.mov"/>
+        </asset>
+    </resources>
+    <library>
+        <event name="Episode">
+            <project name="Fast">
+                <sequence format="r1" duration="3.003s">
+                    <spine>
+                        <asset-clip ref="r2" name="cam-a" offset="0s" start="0s" duration="60060/60000s"/>
+                        <asset-clip ref="r2" name="cam-a" offset="60060/60000s" start="1s" duration="120120/60000s"/>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>

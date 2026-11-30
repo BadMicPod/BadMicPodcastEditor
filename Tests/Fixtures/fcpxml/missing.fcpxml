@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.10">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p30" frameDuration="100/3000s" width="1920" height="1080"/>
+        <asset id="r2" name="gone" start="0s" duration="5s" hasVideo="1" hasAudio="0" format="r1">
+            <media-rep kind="original-media" src="../generated-fcpxml/not-there.mov"/>
+        </asset>
+    </resources>
+    <library>
+        <event name="Episode">
+            <project name="Missing">
+                <sequence format="r1" duration="2s">
+                    <spine>
+                        <asset-clip ref="r2" name="gone" offset="0s" start="0s" duration="2s"/>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>

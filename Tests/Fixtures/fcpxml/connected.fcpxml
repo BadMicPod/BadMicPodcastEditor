@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.8">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p30" frameDuration="1/30s" width="1920" height="1080"/>
+        <asset id="r2" name="cam-a" start="0s" duration="12s" hasVideo="1" hasAudio="0" format="r1" src="../generated-fcpxml/cam-a.mov"/>
+        <asset id="r3" name="cam-b" start="0s" duration="12s" hasVideo="1" hasAudio="0" format="r1" src="../generated-fcpxml/cam-b.mov"/>
+        <asset id="r4" name="music" start="0s" duration="30s" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="2" src="../generated-fcpxml/music.wav"/>
+    </resources>
+    <library>
+        <event name="Episode">
+            <project name="Connected">
+                <sequence format="r1" duration="10s">
+                    <spine>
+                        <asset-clip ref="r2" name="cam-a" offset="0s" start="2s" duration="8s">
+                            <asset-clip ref="r3" name="cam-b" lane="1" offset="5s" start="2s" duration="3s"/>
+                            <asset-clip ref="r4" name="music" lane="-1" offset="2s" start="0s" duration="8s"/>
+                            <title name="Lower third" lane="2" offset="4s" duration="2s">
+                                <text><text-style ref="ts1">Lower third</text-style></text>
+                            </title>
+                        </asset-clip>
+                        <asset-clip ref="r3" name="cam-b" offset="8s" start="0s" duration="2s"/>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>

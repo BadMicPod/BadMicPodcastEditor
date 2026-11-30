@@ -1,220 +1,395 @@
 import Foundation
 
-/// Imports an FCPXML (Final Cut Pro) edit into a project: media, cuts, timing and titles.
-/// Premiere XML support can follow the same shape later.
+/// Imports an FCPXML (Final Cut Pro) edit into a project: media, cuts, connected clips, titles,
+/// and compound or multicam clips flattened to what they show.
+///
+/// Times follow FCPXML: a child's `offset` is in its parent's local time, so a connected clip
+/// lands at `parent.timeline + (child.offset - parent.start)`, applied at every level.
 @MainActor
 enum FCPXMLImporter {
     static var lastError: String?
+    /// Names of media that couldn't be found. Their clips still land, as placeholders.
     static var missingFiles: [String] = []
+
     static func importProject(from url: URL, model: EditorModel) async -> Bool {
-        guard let data = try? Data(contentsOf: url) else { lastError = "Couldn't read the file."; return false }
         lastError = nil
-        let parser = Parser()
-        let xml = XMLParser(data: data)
-        xml.delegate = parser
-        xml.parse()
-        if let e = xml.parserError { lastError = e.localizedDescription; return false }
-        guard let parsedResult = parser.result else { lastError = "The XML couldn't be parsed."; return false }
-        var parsed = parsedResult
-        if let fid = parsed.sequenceFormat, let f = parsed.formats[fid] {
-            if f.0 > 0 { parsed.width = f.0 }
-            if f.1 > 0 { parsed.height = f.1 }
-            if f.2 > 0 { parsed.fps = f.2 }
+        missingFiles = []
+        guard let xmlURL = documentURL(for: url) else {
+            lastError = "Couldn't find an Info.fcpxml inside that folder."
+            return false
+        }
+        guard let data = try? Data(contentsOf: xmlURL) else { lastError = "Couldn't read the file."; return false }
+        let root: XMLElement
+        do {
+            let doc = try XMLDocument(data: data, options: [])
+            guard let r = doc.rootElement(), r.name == "fcpxml" else {
+                lastError = "This isn't an FCPXML file."
+                return false
+            }
+            root = r
+        } catch {
+            lastError = "The XML couldn't be parsed: \(error.localizedDescription)"
+            return false
+        }
+        guard let sequence = findSequence(in: root) else {
+            lastError = "There's no sequence in this file."
+            return false
         }
 
-        // Probe each referenced file so the project has real media (dimensions, duration, audio).
-        var assetMap: [String: MediaAsset] = [:]
-        for (aid, info) in parsed.assets {
-            let fileURL = URL(string: info.src) ?? URL(fileURLWithPath: info.src)
-            if let asset = await model.media.importFile(fileURL) {
-                assetMap[aid] = asset
-            } else {
-                // Fall back to a placeholder so the clip still lands, even if the file is offline.
-                let asset = MediaAsset(id: UUID(), path: fileURL.path, name: info.name, kind: info.hasAudio ? .video : .video,
-                                      duration: info.duration, width: parsed.width, height: parsed.height, fps: parsed.fps, hasAudio: info.hasAudio)
-                assetMap[aid] = asset
-            }
-        }
+        let resources = Resources(root: root, base: xmlURL)
+        let format = resources.formats[sequence.attr("format") ?? ""]
+        let walker = Walker(resources: resources)
+        let tcStart = sequence.time("tcStart") ?? 0
+        walker.walk(sequence, pos: -tcStart, source: 0, lane: 0, window: (-.infinity, .infinity), mode: .both)
 
         var project = Project()
-        project.width = parsed.width
-        project.height = parsed.height
-        project.fps = parsed.fps
-        project.assets = Array(assetMap.values)
+        project.width = max(1, format?.width ?? 1920)
+        project.height = max(1, format?.height ?? 1080)
+        project.fps = EditorModel.standardFPS(1 / (format?.frameDuration ?? 1.0 / 30))
 
-        let vTrack = project.videoTracks.first?.id ?? UUID()
-        let aTrack = project.audioTracks.first?.id ?? UUID()
-        let titleTrack = project.videoTracks.count > 1 ? project.videoTracks[1].id : vTrack
+        // Probe each referenced file once, so the project has real media (size, duration, audio).
+        var missing: [String] = []
+        var assetFor: [String: MediaAsset] = [:]
+        var probed: [String: MediaAsset] = [:]
+        for ref in walker.usedRefs {
+            guard let info = resources.assets[ref] else { continue }
+            let need = max(info.duration, walker.need[ref] ?? 0)
+            guard let fileURL = info.url else {
+                missing.append(info.name)
+                continue
+            }
+            if let known = probed[fileURL.path] {
+                assetFor[ref] = known
+            } else if let asset = await model.media.importFile(fileURL) {
+                probed[fileURL.path] = asset
+                assetFor[ref] = asset
+            } else {
+                // A placeholder so the clip still lands even though the file is offline.
+                let asset = MediaAsset(id: UUID(), path: fileURL.path, name: info.name,
+                                       kind: info.hasVideo ? .video : .audio, duration: need,
+                                       width: project.width, height: project.height, fps: project.fps,
+                                       hasAudio: info.hasAudio)
+                assetFor[ref] = asset
+                if !missing.contains(fileURL.lastPathComponent) { missing.append(fileURL.lastPathComponent) }
+            }
+        }
+        for ref in walker.unresolved where !missing.contains("reference \(ref)") {
+            missing.append("reference \(ref)")
+        }
+        project.assets = Array(Dictionary(assetFor.values.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }).values)
 
-        for item in parsed.spine {
-            switch item {
-            case .assetClip(let ref, let offset, let duration, let start, let transition, let lane):
-                guard let asset = assetMap[ref] else { continue }
-                let dur = duration > 0 ? duration : max(1.0 / project.fps, asset.duration - start)
-                guard dur >= 1.0 / project.fps else { continue }
-                var v = Clip(trackID: vTrack, kind: .video, assetID: asset.id, start: offset, duration: dur)
-                v.sourceStart = start
-                if let tk = transition { v.transitionIn = Transition(kind: tk) }
-                var clips: [Clip] = [v]
-                if asset.hasAudio {
-                    let link = UUID()
-                    v.linkID = link
-                    var au = Clip(trackID: aTrack, kind: .audio, assetID: asset.id, start: offset, duration: dur)
-                    au.linkID = link
-                    au.sourceStart = start
-                    clips = [v, au]
+        func videoTrack(_ index: Int) -> UUID {
+            while project.videoTracks.count <= index { project.videoTracks.append(Track(kind: .video)) }
+            return project.videoTracks[index].id
+        }
+        func audioTrack(_ index: Int) -> UUID {
+            while project.audioTracks.count <= index { project.audioTracks.append(Track(kind: .audio)) }
+            return project.audioTracks[index].id
+        }
+        // Lane 0 is the main storyline (V1/A1). Positive lanes are video tracks above it; their
+        // sound goes on the audio track of the same number. Negative lanes are audio tracks below.
+        let audioIndex = { (lane: Int) in abs(lane) }
+
+        for leaf in walker.leaves {
+            guard leaf.duration > 1e-6 else { continue }
+            switch leaf.content {
+            case .media(let ref):
+                guard let asset = assetFor[ref] else { continue }
+                if leaf.video {
+                    var v = Clip(trackID: videoTrack(max(0, leaf.lane)), kind: .video, assetID: asset.id,
+                                 start: leaf.start, duration: leaf.duration)
+                    v.sourceStart = leaf.source
+                    v.transitionIn = leaf.transition
+                    if leaf.audio {
+                        let link = UUID()
+                        v.linkID = link
+                        var a = Clip(trackID: audioTrack(audioIndex(leaf.lane)), kind: .audio, assetID: asset.id,
+                                     start: leaf.start, duration: leaf.duration)
+                        a.linkID = link
+                        a.sourceStart = leaf.source
+                        project.clips.append(v)
+                        project.clips.append(a)
+                    } else {
+                        project.clips.append(v)
+                    }
+                } else if leaf.audio {
+                    var a = Clip(trackID: audioTrack(audioIndex(leaf.lane)), kind: .audio, assetID: asset.id,
+                                 start: leaf.start, duration: leaf.duration)
+                    a.sourceStart = leaf.source
+                    project.clips.append(a)
                 }
-                project.clips.append(contentsOf: clips)
-            case .title(let text, let offset, let duration, _):
-                guard duration > 0 else { continue }
-                var t = Clip(trackID: titleTrack, kind: .text, start: offset, duration: duration)
+            case .title(let text):
+                var t = Clip(trackID: videoTrack(max(1, leaf.lane)), kind: .text, start: leaf.start, duration: leaf.duration)
                 t.text.string = text.isEmpty ? "Title" : text
                 project.clips.append(t)
-            case .gap:
-                break
             }
         }
 
         model.load(project, url: nil)
         model.markDirty()
+        missingFiles = missing
         return true
     }
 
-    // MARK: Parsing
+    /// The XML itself: a `.fcpxml` file, or the `Info.fcpxml` inside a `.fcpxmld` bundle.
+    private static func documentURL(for url: URL) -> URL? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
+        guard isDirectory.boolValue else { return url }
+        let info = url.appendingPathComponent("Info.fcpxml")
+        return FileManager.default.fileExists(atPath: info.path) ? info : nil
+    }
 
-    private struct AssetInfo { var name: String; var src: String; var duration: Double; var hasAudio: Bool; var hasVideo: Bool }
-    private enum SpineItem { case assetClip(ref: String, offset: Double, duration: Double, start: Double, transition: TransitionKind?, lane: Int)
-                             case title(text: String, offset: Double, duration: Double, lane: Int)
-                             case gap }
-
-    private final class Parser: NSObject, XMLParserDelegate {
-        var result: Parsed?
-        struct Parsed {
-            var width = 1920, height = 1080, fps = 30.0
-            var formats: [String: (Int,Int,Double)] = [:]
-            var sequenceFormat: String?
-            var assets: [String: AssetInfo] = [:]
-            var spine: [SpineItem] = []
+    /// The first sequence in the library (not the ones inside compound media).
+    private static func findSequence(in element: XMLElement) -> XMLElement? {
+        for child in element.kids where child.name != "resources" && child.name != "media" {
+            if child.name == "sequence" { return child }
+            if let found = findSequence(in: child) { return found }
         }
-        private var parsed = Parsed()
-        private var stack: [String] = []
-        private var text = ""
-        private var currentTitleText = ""
-        private var currentTitleOffset = 0.0
-        private var currentTitleDuration = 0.0
-        private var inTitle = false
-        private var containerOffset = 0.0
-        private var containerStack: [Double] = []
-        private var pendingTransition: TransitionKind? = nil
-        private var currentAssetID: String?
-        private var currentAssetSrc: String?
-        private var currentAssetHasAudio = false
-        private var currentAssetHasVideo = true
-        private var currentAssetName = "Media"
-        private var inMediaRep = false
+        return nil
+    }
 
-        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
-                    qualifiedName qName: String?, attributes: [String: String] = [:]) {
-            stack.append(elementName)
-            text = ""
-            switch elementName {
-            case "format":
-                if let w = attributes["width"], let wi = Int(w) { parsed.width = wi }
-                if let h = attributes["height"], let hi = Int(h) { parsed.height = hi }
-                if let fd = attributes["frameDuration"] { parsed.fps = 1.0 / max(Self.seconds(fd), 1.0 / 30.0) }
-            case "format":
-                let w = attributes["width"].flatMap(Int.init) ?? 0
-                let h = attributes["height"].flatMap(Int.init) ?? 0
-                let fps = attributes["frameDuration"].map { 1.0 / max(Self.seconds($0), 1.0 / 60.0) } ?? 0.0
-                if let id = attributes["id"] {
-                    parsed.formats[id] = (w > 0 ? w : 1920, h > 0 ? h : 1080, fps > 0 ? fps : 30.0)
+    nonisolated fileprivate static func transitionKind(_ name: String) -> TransitionKind {
+        let n = name.lowercased()
+        if n.contains("dip") { return .dipToBlack }
+        if n.contains("wipe") { return .wipe }
+        if n.contains("slide") || n.contains("push") { return .slideLeft }
+        if n.contains("zoom") { return .zoomIn }
+        if n.contains("blur") { return .blur }
+        if n.contains("spin") { return .spin }
+        if n.contains("glitch") { return .glitch }
+        return .dissolve
+    }
+}
+
+// MARK: - Parsing helpers
+
+/// FCPXML times are rationals in seconds, like "1001/60000s" or "5s".
+private enum FCPTime {
+    static func seconds(_ text: String?) -> Double? {
+        guard var body = text?.trimmingCharacters(in: .whitespaces), body.hasSuffix("s") else { return nil }
+        body.removeLast()
+        if let slash = body.firstIndex(of: "/") {
+            guard let a = Double(body[..<slash]), let b = Double(body[body.index(after: slash)...]), b != 0 else { return nil }
+            return a / b
+        }
+        return Double(body)
+    }
+}
+
+private extension XMLElement {
+    var kids: [XMLElement] { children?.compactMap { $0 as? XMLElement } ?? [] }
+    func attr(_ name: String) -> String? { attribute(forName: name)?.stringValue }
+    func time(_ name: String) -> Double? { FCPTime.seconds(attr(name)) }
+    var lane: Int { Int(attr("lane") ?? "") ?? 0 }
+}
+
+/// The formats, assets and media (compound and multicam) that clips refer to, by id.
+private struct Resources {
+    struct Format { var width: Int; var height: Int; var frameDuration: Double }
+    struct Asset {
+        var name: String
+        var url: URL?
+        var duration: Double
+        var hasVideo: Bool
+        var hasAudio: Bool
+    }
+
+    var formats: [String: Format] = [:]
+    var assets: [String: Asset] = [:]
+    var media: [String: XMLElement] = [:]
+
+    init(root: XMLElement, base: URL) {
+        for resources in root.kids where resources.name == "resources" {
+            for item in resources.kids {
+                guard let id = item.attr("id") else { continue }
+                switch item.name ?? "" {
+                case "format":
+                    formats[id] = Format(width: Int(item.attr("width") ?? "") ?? 1920,
+                                         height: Int(item.attr("height") ?? "") ?? 1080,
+                                         frameDuration: item.time("frameDuration") ?? 1.0 / 30)
+                case "asset":
+                    assets[id] = Asset(name: item.attr("name") ?? "Media",
+                                       url: Resources.mediaURL(for: item, base: base),
+                                       duration: item.time("duration") ?? 0,
+                                       hasVideo: item.attr("hasVideo") != "0",
+                                       hasAudio: item.attr("hasAudio") == "1")
+                case "media":
+                    media[id] = item
+                default:
+                    break
                 }
-            case "sequence":
-                if let f = attributes["format"] { parsed.sequenceFormat = f }
-            case "asset":
-                currentAssetID = attributes["id"]
-                currentAssetSrc = attributes["src"]
-                currentAssetName = attributes["name"] ?? "Media"
-                currentAssetHasAudio = attributes["hasAudio"] == "1"
-                currentAssetHasVideo = attributes["hasVideo"] != "0"
-                if let d = attributes["duration"] { /* store via temp */ }
-            case "media-rep":
-                if let src = attributes["src"] { currentAssetSrc = src }
-            case "asset-clip", "mc-clip", "sync-clip", "ref-clip":
-                let ref = attributes["ref"] ?? attributes["src"] ?? ""
-                let offset = attributes["offset"].map(Self.seconds) ?? 0
-                let duration = attributes["duration"].map(Self.seconds) ?? 0
-                let start = attributes["start"].map(Self.seconds) ?? 0
-                let lane = attributes["lane"].flatMap(Int.init) ?? 0
-                if duration > 0 {
-                    parsed.spine.append(.assetClip(ref: ref, offset: offset + containerOffset, duration: duration, start: start, transition: pendingTransition, lane: lane))
+            }
+        }
+    }
+
+    /// FCPXML 1.9+ puts the file in `<media-rep kind="original-media">`; older files use `src` on the asset.
+    private static func mediaURL(for asset: XMLElement, base: URL) -> URL? {
+        let reps = asset.kids.filter { $0.name == "media-rep" }
+        let rep = reps.first { $0.attr("kind") == "original-media" } ?? reps.first
+        guard let src = rep?.attr("src") ?? asset.attr("src") else { return nil }
+        return URL(string: src, relativeTo: base)?.absoluteURL ?? URL(fileURLWithPath: src, relativeTo: base).absoluteURL
+    }
+}
+
+/// Walks the spine and its connected clips, producing what is on the timeline.
+private final class Walker {
+    /// Which parts of a clip are wanted: a multicam angle may supply the picture and another the sound.
+    struct Mode {
+        var video = true
+        var audio = true
+        static let both = Mode()
+        static let videoOnly = Mode(video: true, audio: false)
+        static let audioOnly = Mode(video: false, audio: true)
+    }
+
+    struct Leaf {
+        enum Content { case media(ref: String), title(String) }
+        var content: Content
+        var lane: Int
+        var start: Double
+        var duration: Double
+        var source: Double
+        var video: Bool
+        var audio: Bool
+        var transition: Transition?
+    }
+
+    let resources: Resources
+    private(set) var leaves: [Leaf] = []
+    /// Asset ids in the order they were first used.
+    private(set) var usedRefs: [String] = []
+    /// References that don't resolve to any asset or media.
+    private(set) var unresolved: [String] = []
+    /// How far into each asset the timeline reaches, so placeholders get a real length.
+    private(set) var need: [String: Double] = [:]
+
+    init(resources: Resources) { self.resources = resources }
+
+    /// Walks the children of a container. `pos` and `source` are the container's timeline position and
+    /// its start (source in) point; `window` is the timeline span the content is shown in.
+    func walk(_ container: XMLElement, pos: Double, source: Double, lane: Int,
+              window: (Double, Double), mode: Mode) {
+        var pending: Transition?
+        for child in container.kids {
+            let kind = child.name ?? ""
+            if kind == "spine" {
+                walk(child, pos: pos, source: source, lane: lane, window: window, mode: mode)
+                continue
+            }
+            if kind == "transition" {
+                let name = child.attr("name") ?? ""
+                pending = Transition(kind: FCPXMLImporter.transitionKind(name), duration: child.time("duration") ?? 0.5)
+                continue
+            }
+            let offset = child.time("offset") ?? 0
+            let duration = child.time("duration") ?? 0
+            let start = child.time("start") ?? 0
+            // The child's offset is in the container's local time.
+            let p = pos + (offset - source)
+            let childLane = lane + child.lane
+
+            switch kind {
+            case "asset-clip", "video", "audio":
+                let ref = child.attr("ref") ?? ""
+                if resources.assets[ref] != nil {
+                    addMedia(ref, pos: p, duration: duration, source: start, lane: childLane,
+                             window: window, mode: mode, transition: pending)
+                } else {
+                    unresolved.append(ref)
                 }
-                pendingTransition = nil
-            case "clip":
-                containerStack.append(containerOffset)
-                containerOffset += attributes["offset"].map(Self.seconds) ?? 0
-            case "transition":
-                let name = (attributes["name"] ?? "").lowercased()
-                let kind: TransitionKind
-                if name.contains("dip") { kind = .dipToBlack }
-                else if name.contains("wipe") { kind = .wipe }
-                else if name.contains("slide") { kind = .slideLeft }
-                else if name.contains("zoom") { kind = .zoomIn }
-                else { kind = .dissolve }
-                pendingTransition = kind
+                pending = nil
+                walk(child, pos: p, source: start, lane: childLane, window: window, mode: mode)
+
+            case "clip", "sync-clip", "gap":
+                pending = nil
+                walk(child, pos: p, source: start, lane: childLane, window: window, mode: mode)
+
             case "title":
-                inTitle = true
-                currentTitleText = attributes["name"] ?? ""
-                currentTitleOffset = (attributes["offset"].map(Self.seconds) ?? 0) + containerOffset
-                currentTitleDuration = attributes["duration"].map(Self.seconds) ?? 0
-            case "text":
-                currentTitleText = ""
-            default: break
-            }
-        }
-
-        func parser(_ parser: XMLParser, foundCharacters string: String) {
-            text += string
-            if inTitle, stack.last == "text" { currentTitleText += string }
-        }
-
-        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
-                    qualifiedName qName: String?) {
-            if elementName == "asset" {
-                if let id = currentAssetID, let src = currentAssetSrc {
-                    parsed.assets[id] = AssetInfo(
-                        name: currentAssetName,
-                        src: src,
-                        duration: 0,
-                        hasAudio: currentAssetHasAudio,
-                        hasVideo: currentAssetHasVideo)
+                let text = child.kids.first { $0.name == "text" }?.stringValue ?? ""
+                if mode.video, let shown = visible(pos: p, duration: duration, source: start, window: window) {
+                    leaves.append(Leaf(content: .title(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                                       lane: childLane, start: shown.start, duration: shown.duration,
+                                       source: shown.source, video: true, audio: false, transition: nil))
                 }
-                currentAssetID = nil
-            }
-            if elementName == "title" {
-                parsed.spine.append(.title(text: currentTitleText.trimmingCharacters(in: .whitespacesAndNewlines),
-                                           offset: currentTitleOffset, duration: currentTitleDuration, lane: 0))
-                inTitle = false
-            }
-            if elementName == "clip", !containerStack.isEmpty {
-                containerOffset = containerStack.removeLast()
-            }
-            if !stack.isEmpty { stack.removeLast() }
-        }
+                pending = nil
 
-        static func seconds(_ s: String) -> Double {
-            if s.hasSuffix("s") {
-                let body = String(s.dropLast())
-                let parts = body.split(separator: "/")
-                if parts.count == 2, let a = Double(parts[0]), let b = Double(parts[1]), b != 0 { return a / b }
-                if let v = Double(body) { return v }
-            }
-            return 0
-        }
+            case "ref-clip":
+                let ref = child.attr("ref") ?? ""
+                let shownWindow = (max(window.0, p), min(window.1, p + duration))
+                if let sequence = resources.media[ref]?.kids.first(where: { $0.name == "sequence" }) {
+                    // Compound clip: its own timeline, shown from `start` for `duration`.
+                    let tcStart = sequence.time("tcStart") ?? 0
+                    walk(sequence, pos: p - tcStart, source: start, lane: childLane,
+                         window: shownWindow, mode: mode)
+                } else if resources.assets[ref] != nil {
+                    addMedia(ref, pos: p, duration: duration, source: start, lane: childLane,
+                             window: window, mode: mode, transition: pending)
+                } else {
+                    unresolved.append(ref)
+                }
+                pending = nil
+                walk(child, pos: p, source: start, lane: childLane, window: window, mode: mode)
 
-        func parserDidEndDocument(_ parser: XMLParser) {
-            if parser.parserError != nil { result = nil }
-            else { result = parsed }
+            case "mc-clip":
+                let ref = child.attr("ref") ?? ""
+                let shownWindow = (max(window.0, p), min(window.1, p + duration))
+                if let multicam = resources.media[ref]?.kids.first(where: { $0.name == "multicam" }) {
+                    walkMulticam(child, multicam: multicam, pos: p, start: start, lane: childLane, window: shownWindow)
+                } else {
+                    unresolved.append(ref)
+                }
+                pending = nil
+                walk(child, pos: p, source: start, lane: childLane, window: window, mode: mode)
+
+            default:
+                break
+            }
         }
+    }
+
+    /// A multicam clip becomes the angle its `mc-source` elements pick: the video angle for the
+    /// picture and the audio angle for the sound. If they're the same angle, it's one clip.
+    private func walkMulticam(_ clip: XMLElement, multicam: XMLElement, pos: Double, start: Double,
+                              lane: Int, window: (Double, Double)) {
+        let angles = multicam.kids.filter { $0.name == "mc-angle" }
+        let sources = clip.kids.filter { $0.name == "mc-source" }
+        func angle(_ id: String?) -> XMLElement? { angles.first { $0.attr("angleID") == id } }
+        let videoID = sources.first { ["all", "video"].contains($0.attr("srcEnable") ?? "all") }?.attr("angleID")
+        let audioID = sources.first { ["all", "audio"].contains($0.attr("srcEnable") ?? "all") }?.attr("angleID")
+        let videoAngle = angle(videoID ?? audioID ?? angles.first?.attr("angleID"))
+        let audioAngle = angle(audioID ?? videoID ?? angles.first?.attr("angleID"))
+
+        if let videoAngle, videoAngle === audioAngle {
+            walk(videoAngle, pos: pos, source: start, lane: lane, window: window, mode: .both)
+        } else {
+            if let videoAngle {
+                walk(videoAngle, pos: pos, source: start, lane: lane, window: window, mode: .videoOnly)
+            }
+            if let audioAngle {
+                walk(audioAngle, pos: pos, source: start, lane: lane, window: window, mode: .audioOnly)
+            }
+        }
+    }
+
+    private func addMedia(_ ref: String, pos: Double, duration: Double, source: Double, lane: Int,
+                          window: (Double, Double), mode: Mode, transition: Transition?) {
+        guard let info = resources.assets[ref] else { return }
+        need[ref] = max(need[ref] ?? 0, source + duration)
+        let video = mode.video && info.hasVideo
+        let audio = mode.audio && (info.hasAudio || !info.hasVideo)
+        guard video || audio, let shown = visible(pos: pos, duration: duration, source: source, window: window) else { return }
+        if !usedRefs.contains(ref) { usedRefs.append(ref) }
+        leaves.append(Leaf(content: .media(ref: ref), lane: lane, start: shown.start, duration: shown.duration,
+                           source: shown.source, video: video, audio: audio, transition: transition))
+    }
+
+    /// The part of a clip that falls inside `window`, with its source start moved to match.
+    private func visible(pos: Double, duration: Double, source: Double,
+                         window: (Double, Double)) -> (start: Double, duration: Double, source: Double)? {
+        let s = max(pos, window.0)
+        let e = min(pos + duration, window.1)
+        guard e - s > 1e-6 else { return nil }
+        return (s, e - s, source + (s - pos))
     }
 }

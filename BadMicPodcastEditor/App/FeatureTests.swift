@@ -33,9 +33,139 @@ enum FeatureTests {
     // MARK: Imports
 
     static func runImports(_ dir: URL) async -> Bool {
-        // Stubs: filled in by the import prompts.
-        print("PASS imports (stub)")
-        return true
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+            if ok {
+                print("PASS \(name)")
+            } else {
+                failures += 1
+                print("FAIL \(name): \(detail())")
+            }
+        }
+
+        // Media the fixtures point at, made once. Fixtures reach it through a relative path.
+        let media = dir.appendingPathComponent("generated-fcpxml", isDirectory: true)
+        let fixtures = dir.appendingPathComponent("fcpxml", isDirectory: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: media, withIntermediateDirectories: true)
+        for name in ["cam-a.mov", "cam-b.mov"] where !fm.fileExists(atPath: media.appendingPathComponent(name).path) {
+            let made = await writeSilentMovie(to: media.appendingPathComponent(name), seconds: 12)
+            check("write \(name)", made, "AVAssetWriter failed")
+        }
+        let music = media.appendingPathComponent("music.wav")
+        if !fm.fileExists(atPath: music.path) {
+            do { try writeWAV(randomBursts(seconds: 30, seed: 5), to: music) } catch {
+                check("write music.wav", false, "\(error)")
+            }
+        }
+
+        func load(_ name: String) async -> Project? {
+            let model = EditorModel()
+            guard await FCPXMLImporter.importProject(from: fixtures.appendingPathComponent(name), model: model) else {
+                print("FAIL \(name) import: \(FCPXMLImporter.lastError ?? "unknown error")")
+                return nil
+            }
+            return model.project
+        }
+        func file(_ p: Project, _ c: Clip) -> String { p.asset(c.assetID)?.url.lastPathComponent ?? "" }
+        func trackIndex(_ p: Project, _ c: Clip) -> Int? {
+            p.videoTracks.firstIndex { $0.id == c.trackID } ?? p.audioTracks.firstIndex { $0.id == c.trackID }
+        }
+        func near(_ a: Double, _ b: Double, _ tolerance: Double = 0.01) -> Bool { abs(a - b) <= tolerance }
+
+        // Primary storyline: timecode start is removed, the dissolve is kept, three cuts.
+        if let p = await load("primary.fcpxml") {
+            let v = p.clips.filter { $0.kind == .video }.sorted { $0.start < $1.start }
+            check("primary: 30 fps", near(p.fps, 30), "\(p.fps)")
+            check("primary: three cuts on V1", v.count == 3 && v.allSatisfy { trackIndex(p, $0) == 0 },
+                  "\(v.count) clips")
+            if v.count == 3 {
+                check("primary: first cut at 0 from its in point",
+                      near(v[0].start, 0) && near(v[0].duration, 3) && near(v[0].sourceStart, 0) && file(p, v[0]) == "cam-a.mov",
+                      "start \(v[0].start) dur \(v[0].duration) src \(v[0].sourceStart)")
+                check("primary: second cut sits at 3 with its in point",
+                      near(v[1].start, 3) && near(v[1].duration, 4) && near(v[1].sourceStart, 1) && file(p, v[1]) == "cam-b.mov",
+                      "start \(v[1].start) dur \(v[1].duration) src \(v[1].sourceStart)")
+                check("primary: cross dissolve carried over",
+                      v[1].transitionIn?.kind == .dissolve && near(v[1].transitionIn?.duration ?? 0, 1),
+                      "\(String(describing: v[1].transitionIn))")
+                check("primary: third cut at 7",
+                      near(v[2].start, 7) && near(v[2].duration, 2) && near(v[2].sourceStart, 5),
+                      "start \(v[2].start) dur \(v[2].duration) src \(v[2].sourceStart)")
+            }
+        }
+
+        // Connected clips: a child's offset is in its parent's local time (parent starts at 2 s).
+        if let p = await load("connected.fcpxml") {
+            let video = p.clips.filter { $0.kind == .video }
+            let broll = video.first { file(p, $0) == "cam-b.mov" && trackIndex(p, $0) == 1 }
+            check("connected: B-roll on lane 1 (V2) at parent + (5 - 2) = 3",
+                  broll.map { near($0.start, 3) && near($0.duration, 3) && near($0.sourceStart, 2) } == true,
+                  broll.map { "start \($0.start) dur \($0.duration) src \($0.sourceStart)" } ?? "missing")
+            let parent = video.first { file(p, $0) == "cam-a.mov" }
+            check("connected: parent starts at 0 and trims from 2 s",
+                  parent.map { near($0.start, 0) && near($0.duration, 8) && near($0.sourceStart, 2) && trackIndex(p, $0) == 0 } == true,
+                  parent.map { "start \($0.start) dur \($0.duration) src \($0.sourceStart)" } ?? "missing")
+            let tone = p.clips.first { $0.kind == .audio }
+            check("connected: audio-only music lands as an audio clip on A2 (lane -1)",
+                  tone.map { $0.kind == .audio && near($0.start, 0) && near($0.duration, 8) && trackIndex(p, $0) == 1 && file(p, $0) == "music.wav" } == true,
+                  tone.map { "kind \($0.kind) start \($0.start) track \(trackIndex(p, $0) ?? -1)" } ?? "no audio clip")
+            let title = p.clips.first { $0.kind == .text }
+            check("connected: title at parent + (4 - 2) = 2, with its text",
+                  title.map { near($0.start, 2) && near($0.duration, 2) && $0.text.string == "Lower third" && trackIndex(p, $0) == 2 } == true,
+                  title.map { "start \($0.start) dur \($0.duration) text \($0.text.string)" } ?? "no title")
+            let after = video.first { file(p, $0) == "cam-b.mov" && trackIndex(p, $0) == 0 }
+            check("connected: spine clip after the parent starts at 8",
+                  after.map { near($0.start, 8) && near($0.duration, 2) } == true,
+                  after.map { "start \($0.start)" } ?? "missing")
+        }
+
+        // 59.94 fps: fractional frame durations stay exact.
+        if let p = await load("fps5994.fcpxml") {
+            check("59.94: project rate is 59.94", near(p.fps, 59.94, 0.01), "\(p.fps)")
+            let c = p.clips.filter { $0.kind == .video }.sorted { $0.start < $1.start }
+            let frame = 1 / 59.94
+            check("59.94: two cuts, second starts at 1.001 s within a frame",
+                  c.count == 2 && near(c[1].start, 1.001, frame / 2) && near(c[1].duration, 2.002, frame / 2)
+                      && near(c[1].sourceStart, 1, frame / 2),
+                  c.map { "start \($0.start) dur \($0.duration) src \($0.sourceStart)" }.joined(separator: ", "))
+        }
+
+        // Multicam: the clip becomes the angle its mc-source names (Cam B), starting at 1 s in the angle.
+        if let p = await load("multicam.fcpxml") {
+            let c = p.clips.filter { $0.kind == .video }
+            check("multicam: one clip of the active angle (cam-b), not dropped",
+                  c.count == 1 && file(p, c[0]) == "cam-b.mov" && trackIndex(p, c[0]) == 0,
+                  c.map { file(p, $0) }.joined(separator: ", "))
+            if let clip = c.first {
+                check("multicam: starts at 0, 4 s long, source 1 s",
+                      near(clip.start, 0) && near(clip.duration, 4) && near(clip.sourceStart, 1),
+                      "start \(clip.start) dur \(clip.duration) src \(clip.sourceStart)")
+            }
+        }
+
+        // Compound clip: its spine is inlined, cut to the 1–4 s the reference shows.
+        if let p = await load("compound.fcpxml") {
+            let c = p.clips.filter { $0.kind == .video }.sorted { $0.start < $1.start }
+            check("compound: two inlined cuts", c.count == 2, "\(c.count) clips")
+            if c.count == 2 {
+                check("compound: first cut is cam-a, 1 s long, from 1 s",
+                      near(c[0].start, 0) && near(c[0].duration, 1) && near(c[0].sourceStart, 1) && file(p, c[0]) == "cam-a.mov",
+                      "start \(c[0].start) dur \(c[0].duration) src \(c[0].sourceStart) \(file(p, c[0]))")
+                check("compound: second cut is cam-b from its start, 2 s long",
+                      near(c[1].start, 1) && near(c[1].duration, 2) && near(c[1].sourceStart, 0) && file(p, c[1]) == "cam-b.mov",
+                      "start \(c[1].start) dur \(c[1].duration) src \(c[1].sourceStart) \(file(p, c[1]))")
+            }
+        }
+
+        // A missing file still lands as a placeholder, and is named once at the end.
+        if let p = await load("missing.fcpxml") {
+            let c = p.clips.filter { $0.kind == .video }
+            check("missing: clip still lands", c.count == 1 && near(c[0].duration, 2), "\(c.count) clips")
+            check("missing: the file is reported", FCPXMLImporter.missingFiles == ["not-there.mov"],
+                  "\(FCPXMLImporter.missingFiles)")
+        }
+        return failures == 0
     }
 
     // MARK: Multicam
