@@ -1936,6 +1936,18 @@ final class EditorModel: ObservableObject {
         let assets = ids.compactMap { project.asset($0) }.filter { $0.kind == .video }
         guard assets.count >= 2 else { return nil }
         let urls = assets.map(\.url)
+        // Timecode is exact when every camera recorded it; sound is the fallback.
+        var starts: [Double?] = []
+        for asset in assets { starts.append(await MulticamSync.timecodeStart(asset.url, fps: asset.fps)) }
+        if let offsets = MulticamSync.timecodeOffsets(starts: starts) {
+            let group = MulticamGroup(name: "Multicam", angleAssetIDs: assets.map(\.id), syncOffsets: offsets,
+                                      angleNames: assets.map(\.name), syncConfidence: offsets.map { _ in 1 })
+            mutate { p in
+                if p.multicamGroups == nil { p.multicamGroups = [] }
+                p.multicamGroups?.append(group)
+            }
+            return group.id
+        }
         multicamSyncProgress = 0
         let results = await MulticamSync.results(for: urls) { [weak self] fraction in
             Task { @MainActor in
@@ -2022,6 +2034,32 @@ final class EditorModel: ObservableObject {
             clips = [v, au]
         }
         insert(clips)
+    }
+
+    /// Lines every angle up by timecode, moving the footage already on the timeline in one undo step.
+    /// Returns false (and changes nothing) when an angle has no timecode.
+    @discardableResult
+    func resyncMulticamByTimecode(groupID: UUID) async -> Bool {
+        guard let group = project.multicamGroup(groupID) else { return false }
+        var starts: [Double?] = []
+        for id in group.angleAssetIDs {
+            guard let asset = project.asset(id) else { return false }
+            starts.append(await MulticamSync.timecodeStart(asset.url, fps: asset.fps))
+        }
+        guard let offsets = MulticamSync.timecodeOffsets(starts: starts), offsets.count == group.syncOffsets.count else {
+            return false
+        }
+        mutate { p in
+            guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+            for angle in offsets.indices {
+                let delta = offsets[angle] - p.multicamGroups![gi].syncOffsets[angle]
+                guard abs(delta) > 1e-9 else { continue }
+                p.multicamGroups![gi].syncOffsets[angle] = offsets[angle]
+                p.shiftMulticamSource(groupID: groupID, angle: angle, by: delta, audio: nil)
+            }
+            p.multicamGroups![gi].syncConfidence = offsets.map { _ in 1 }
+        }
+        return true
     }
 
     func nudgeMulticamOffset(groupID: UUID, angle: Int, by seconds: Double) {

@@ -80,6 +80,40 @@ enum MulticamSync {
         return out
     }
 
+    // MARK: Timecode
+
+    /// When a camera started recording, in seconds since its timecode clock's midnight, read from
+    /// the file's timecode track. nil when the file has no timecode track.
+    static func timecodeStart(_ url: URL, fps: Double) async -> Double? {
+        guard fps > 0 else { return nil }
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .timecode).first,
+              let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        guard reader.startReading() else { return nil }
+        defer { reader.cancelReading() }
+        // The first sample is the frame count at the start of the recording, big-endian.
+        guard let sample = output.copyNextSampleBuffer(),
+              let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
+        var length = 0
+        var pointer: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+                                          totalLengthOut: &length, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
+              let p = pointer, length >= 4 else { return nil }
+        let frame = UInt32(bigEndian: UnsafeRawPointer(p).loadUnaligned(as: UInt32.self))
+        return Double(frame) / fps
+    }
+
+    /// Offsets that line up cameras by their timecode starts, in the same convention as audio sync
+    /// (`mediaTime = commonTime + offset`): angle 0 is the reference. nil unless every angle has a start.
+    static func timecodeOffsets(starts: [Double?]) -> [Double]? {
+        let known = starts.compactMap { $0 }
+        guard known.count == starts.count, let reference = known.first else { return nil }
+        return known.map { reference - $0 }
+    }
+
     // MARK: Reading
 
     /// Reads mono 8 kHz float audio up to `maxSeconds` and builds its loudness envelope.

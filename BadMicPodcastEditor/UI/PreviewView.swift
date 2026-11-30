@@ -527,6 +527,19 @@ struct MulticamAngleBar: View {
         }
         .padding(6)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.panel.opacity(0.85)))
+        .contextMenu {
+            Button("Sync All Angles by Timecode") {
+                Task { @MainActor in
+                    let done = await model.resyncMulticamByTimecode(groupID: group.id)
+                    if !done {
+                        let alert = BadMicAlert()
+                        alert.messageText = "Can't sync by timecode"
+                        alert.informativeText = "Every angle needs a timecode track for this. Use the nudge menu to line angles up by hand."
+                        alert.runModal()
+                    }
+                }
+            }
+        }
     }
 }
 

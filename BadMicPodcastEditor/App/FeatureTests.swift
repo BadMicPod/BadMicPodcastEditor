@@ -268,6 +268,14 @@ enum FeatureTests {
             check("angle starting 10 min in is found", false, "no results")
         }
 
+        // Timecode: a camera that started 2.5 s after angle 0 has offset -2.5, and one that started
+        // 2 s before has +2. Any camera without timecode disables timecode sync.
+        let tc = MulticamSync.timecodeOffsets(starts: [10, 12.5, 8])
+        check("timecode offsets follow the camera start times",
+              tc.map { abs($0[0]) < 1e-9 && abs($0[1] + 2.5) < 1e-9 && abs($0[2] - 2) < 1e-9 } == true,
+              "\(String(describing: tc))")
+        check("timecode sync needs every angle", MulticamSync.timecodeOffsets(starts: [10, nil]) == nil)
+
         checkMulticamPlacement(check)
         return failures == 0
     }
