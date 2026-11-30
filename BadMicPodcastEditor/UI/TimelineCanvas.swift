@@ -79,6 +79,8 @@ final class TimelineCanvas: NSView {
         case marker(id: UUID, startX: CGFloat, moved: Bool)
         /// One end of the in/out range.
         case rangeEdge(isIn: Bool)
+        /// A through edit's dotted line: dragging rolls it, and the roll is made when the mouse is let go.
+        case roll(cut: MulticamThroughEdit, startTime: Double)
     }
 
     private var drag = Drag.none
@@ -447,6 +449,14 @@ final class TimelineCanvas: NSView {
         lastDragPoint = p
         let extend = event.modifierFlags.contains(.shift)
 
+        if let cut = throughEdit(at: p) {
+            model.selection = []
+            model.selectedCut = cut
+            drag = .roll(cut: cut, startTime: time(atX: p.x))
+            return
+        }
+        model.selectedCut = nil
+
         if p.y < TimelineLayout.ruler {
             // The playhead sits on top of markers, so near it a click takes the playhead; a marker
             // under it can still be clicked by its name.
@@ -548,8 +558,20 @@ final class TimelineCanvas: NSView {
         }
     }
 
+    /// The through edit whose dotted line is under the pointer, if any.
+    private func throughEdit(at p: CGPoint) -> MulticamThroughEdit? {
+        guard p.y >= TimelineLayout.ruler else { return nil }
+        for cut in model.project.multicamThroughEdits() {
+            guard let right = model.project.clips.first(where: { $0.id == cut.right }), let r = rect(for: right) else { continue }
+            if abs(p.x - r.minX) <= 4, p.y >= r.minY, p.y <= r.maxY { return cut }
+        }
+        return nil
+    }
+
     private func handleDrag(at p: CGPoint) {
         switch drag {
+        case .roll:
+            break
         case .none:
             break
         case .scrub:
@@ -651,6 +673,13 @@ final class TimelineCanvas: NSView {
             model.engine.endStill()
         }
         switch finished {
+        case .roll(let cut, let startTime):
+            let frame = 1 / model.project.fps
+            let seconds = ((time(atX: lastDragPoint.x) - startTime) / frame).rounded() * frame
+            if abs(seconds) > 1e-9, model.rollThroughEdit(groupID: cut.groupID, at: cut.time, by: seconds) {
+                // The cut has moved; the selection follows it by being cleared.
+                model.selectedCut = nil
+            }
         case .move where duplicating:
             // ⌥-drag: the clips stay where they were and copies land where they were dropped.
             let moved = Array(overrides.values)
@@ -1346,18 +1375,19 @@ final class TimelineCanvas: NSView {
             drawClip(c, ctx: ctx, alpha: 0.55)
         }
 
-        // Through edits: a dotted line on every cut inside a multicam clip.
-        ctx.saveGState()
-        ctx.setStrokeColor(Theme.NS.ink(0.5).cgColor)
-        ctx.setLineWidth(1)
-        ctx.setLineDash(phase: 0, lengths: [3, 3])
+        // Through edits: a dotted line on every cut inside a multicam clip; the selected one is solid and accent-coloured.
         for cut in project.multicamThroughEdits() {
             guard let right = project.clips.first(where: { $0.id == cut.right }), let r = rect(for: right) else { continue }
+            let selected = model.selectedCut.map { $0.groupID == cut.groupID && abs($0.time - cut.time) < 1e-6 } ?? false
+            ctx.saveGState()
+            ctx.setStrokeColor(selected ? NSColor.controlAccentColor.cgColor : Theme.NS.ink(0.5).cgColor)
+            ctx.setLineWidth(selected ? 2 : 1)
+            ctx.setLineDash(phase: 0, lengths: selected ? [] : [3, 3])
             ctx.move(to: CGPoint(x: r.minX, y: r.minY + 4))
             ctx.addLine(to: CGPoint(x: r.minX, y: r.maxY - 4))
+            ctx.strokePath()
+            ctx.restoreGState()
         }
-        ctx.strokePath()
-        ctx.restoreGState()
 
         // Transitions: a hatched block over the stretch each one covers.
         for b in project.clips where b.transitionIn != nil && !lifted.contains(b.id) {

@@ -62,6 +62,8 @@ final class EditorModel: ObservableObject {
     }
     /// Captions picked on the caption track (by `CaptionBlock.id`); picking clips clears them.
     @Published var captionSelection: Set<String> = []
+    /// A through edit in a multicam clip that was clicked: Delete rejoins it.
+    @Published var selectedCut: MulticamThroughEdit?
     /// The caption track's header was clicked: the inspector shows the caption style.
     @Published var captionsFocused = false
     /// A caption to retype: the inspector puts its text field on it.
@@ -1911,6 +1913,11 @@ final class EditorModel: ObservableObject {
     // MARK: Editing commands
 
     func deleteSelection(ripple: Bool = false) {
+        if selection.isEmpty, let cut = selectedCut {
+            selectedCut = nil
+            rejoinThroughEdit(groupID: cut.groupID, at: cut.time)
+            return
+        }
         if selection.isEmpty, !captionSelection.isEmpty { return deleteSelectedCaptions() }
         guard !selection.isEmpty else { return }
         let ids = project.unlocked(project.linked(selection))

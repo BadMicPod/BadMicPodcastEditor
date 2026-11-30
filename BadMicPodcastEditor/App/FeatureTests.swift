@@ -464,6 +464,20 @@ enum FeatureTests {
                   "\(videoPieces(model).count) pieces")
             check("rejoin: no through edit is left", model.project.multicamThroughEdits().isEmpty)
         }
+        // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.seek(to: 40)
+            model.splitAtPlayhead()
+            model.selection = []
+            model.selectedCut = model.project.multicamThroughEdits().first
+            model.deleteSelection()
+            check("delete: a selected through edit is rejoined", videoPieces(model).count == 1
+                  && model.project.multicamThroughEdits().isEmpty && model.selectedCut == nil,
+                  "\(videoPieces(model).count) pieces")
+            _ = group
+        }
+
         // An angle change is a cut too: rolling it moves the change in the list, and rejoining it takes the change out.
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m
