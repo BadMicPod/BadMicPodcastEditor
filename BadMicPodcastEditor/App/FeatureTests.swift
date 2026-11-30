@@ -464,6 +464,22 @@ enum FeatureTests {
                   "\(videoPieces(model).count) pieces")
             check("rejoin: no through edit is left", model.project.multicamThroughEdits().isEmpty)
         }
+        // Roll preview: the cut follows the drag, and letting go records one undo step at the last position.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.seek(to: 40)
+            model.splitAtPlayhead()
+            model.previewRollThroughEdit(groupID: group.id, at: 40, by: 3)
+            model.previewRollThroughEdit(groupID: group.id, at: 40, by: 7)
+            check("roll preview: the cut follows the drag without recording",
+                  videoPieces(model).first.map { abs($0.end - 47) < 1e-6 } == true)
+            model.endRollThroughEdit(groupID: group.id, at: 40, by: 7)
+            check("roll: letting go keeps the last position", videoPieces(model).first.map { abs($0.end - 47) < 1e-6 } == true)
+            model.undo()
+            check("roll: one undo goes back to before the roll", videoPieces(model).first.map { abs($0.end - 40) < 1e-6 } == true,
+                  "\(videoPieces(model).map { $0.end })")
+        }
+
         // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m

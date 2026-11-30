@@ -64,6 +64,8 @@ final class EditorModel: ObservableObject {
     @Published var captionSelection: Set<String> = []
     /// A through edit in a multicam clip that was clicked: Delete rejoins it.
     @Published var selectedCut: MulticamThroughEdit?
+    /// The project before a roll drag started, while the drag is previewed.
+    private var rollPreviewBase: Project?
     /// The caption track's header was clicked: the inspector shows the caption style.
     @Published var captionsFocused = false
     /// A caption to retype: the inspector puts its text field on it.
@@ -2273,6 +2275,32 @@ final class EditorModel: ObservableObject {
         var done = false
         mutate { p in done = p.rejoinThroughEdit(groupID: groupID, at: time) }
         return done
+    }
+
+    /// Shows a through edit rolled by `seconds` while the mouse is down: nothing is recorded yet. Each call
+    /// starts from the project as it was when the roll began, so the preview follows the mouse exactly.
+    func previewRollThroughEdit(groupID: UUID, at time: Double, by seconds: Double) {
+        if rollPreviewBase == nil { rollPreviewBase = project }
+        guard let base = rollPreviewBase else { return }
+        var p = base
+        p.rollThroughEdit(groupID: groupID, at: time, by: seconds)
+        p.sanitize()
+        project = p
+        setNeedsRebuild()
+    }
+
+    /// Ends a roll preview: the project goes back to how it was, and the final roll is recorded as one undo step.
+    @discardableResult
+    func endRollThroughEdit(groupID: UUID, at time: Double, by seconds: Double) -> Bool {
+        if let base = rollPreviewBase {
+            project = base
+            rollPreviewBase = nil
+        }
+        guard abs(seconds) > 1e-9 else {
+            setNeedsRebuild()
+            return false
+        }
+        return rollThroughEdit(groupID: groupID, at: time, by: seconds)
     }
 
     /// Rolls a multicam through edit by `seconds`, in one undo step.

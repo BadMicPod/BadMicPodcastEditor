@@ -570,8 +570,10 @@ final class TimelineCanvas: NSView {
 
     private func handleDrag(at p: CGPoint) {
         switch drag {
-        case .roll:
-            break
+        case .roll(let cut, let startTime):
+            let frame = 1 / model.project.fps
+            let seconds = ((time(atX: p.x) - startTime) / frame).rounded() * frame
+            model.previewRollThroughEdit(groupID: cut.groupID, at: cut.time, by: seconds)
         case .none:
             break
         case .scrub:
@@ -676,7 +678,7 @@ final class TimelineCanvas: NSView {
         case .roll(let cut, let startTime):
             let frame = 1 / model.project.fps
             let seconds = ((time(atX: lastDragPoint.x) - startTime) / frame).rounded() * frame
-            if abs(seconds) > 1e-9, model.rollThroughEdit(groupID: cut.groupID, at: cut.time, by: seconds) {
+            if model.endRollThroughEdit(groupID: cut.groupID, at: cut.time, by: seconds) {
                 // The cut has moved; the selection follows it by being cleared.
                 model.selectedCut = nil
             }
