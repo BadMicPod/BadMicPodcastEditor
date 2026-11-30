@@ -340,6 +340,12 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
         self.syncConfidence = syncConfidence
     }
 
+    /// The name shown for an angle: its own name, or "Angle N".
+    func displayName(_ i: Int) -> String {
+        if let names = angleNames, names.indices.contains(i), !names[i].isEmpty { return names[i] }
+        return "Angle \(i + 1)"
+    }
+
     mutating func removeAngle(_ i: Int) {
         angleAssetIDs.remove(at: i)
         syncOffsets.remove(at: i)

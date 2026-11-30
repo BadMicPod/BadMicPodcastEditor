@@ -480,6 +480,25 @@ enum FeatureTests {
                   "\(videoPieces(model).map { $0.end })")
         }
 
+        // Active angles on several selected clips at once: video and sound, each over its own stretch.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.seek(to: 40)
+            model.splitAtPlayhead()
+            let both = Set(videoPieces(model).map(\.id))
+            model.setActiveAngle(clipIDs: both, video: 1)
+            check("active video angle: applies to every selected clip",
+                  videoPieces(model).allSatisfy { $0.multicamAngle == 1 } && videoPieces(model).count >= 1,
+                  "\(videoPieces(model).map { $0.multicamAngle ?? -1 })")
+            // The video change gives the pieces new ids, so the audio change takes them again.
+            model.setActiveAngle(clipIDs: Set(videoPieces(model).map(\.id)), audio: 1)
+            check("active audio angle: sound follows at every point",
+                  model.activeAudioAngle(groupID: group.id, at: 20) == 1 && model.activeAudioAngle(groupID: group.id, at: 50) == 1)
+            model.undo()
+            check("active angles: one undo takes the sound change back", model.activeAudioAngle(groupID: group.id, at: 50) == 0,
+                  "sound at 50 is \(String(describing: model.activeAudioAngle(groupID: group.id, at: 50)))")
+        }
+
         // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m

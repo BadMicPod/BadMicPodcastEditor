@@ -316,6 +316,7 @@ struct InspectorView: View {
         } else if visual.count == 1, visual[0].kind == .text {
             textTransformSection(visual[0])
         }
+        angleSection(visual)
         if visual.count == 1 { transitionSection(visual[0]) }
         if !visual.isEmpty { fadeSection(audio.isEmpty ? "Fade" : "Video fade", visual) }
         if !audio.isEmpty { fadeSection(visual.isEmpty ? "Fade" : "Audio fade", audio) }
@@ -455,6 +456,41 @@ struct InspectorView: View {
     static func percentTenths(_ v: Double) -> String { tenths(v) + "%" }
 
     /// Transitions on the cuts either side of a clip: In blends from the clip before, Out into the clip after.
+    /// The active video and audio angle of the selected multicam clips, changed together for all of them.
+    @ViewBuilder private func angleSection(_ clips: [Clip]) -> some View {
+        if let first = clips.first(where: { $0.multicamGroupID != nil }),
+           let gid = first.multicamGroupID, let g = model.project.multicamGroup(gid), g.allAngleAudio == true {
+            let ids = Set(clips.filter { $0.multicamGroupID != nil }.map(\.id))
+            let video = first.multicamAngle ?? 0
+            let sound = model.activeAudioAngle(groupID: gid, at: first.start) ?? -1
+            InspectorSection("Angles") {
+                angleRow("Active Video Angle", g, current: video) { i in model.setActiveAngle(clipIDs: ids, video: i) }
+                angleRow("Active Audio Angle", g, current: sound) { i in model.setActiveAngle(clipIDs: ids, audio: i) }
+            }
+        }
+    }
+
+    @ViewBuilder private func angleRow(_ label: String, _ g: MulticamGroup, current: Int,
+                                       choose: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.textDim)
+            Spacer(minLength: 4)
+            Menu {
+                ForEach(g.angleAssetIDs.indices, id: \.self) { i in
+                    Button(g.displayName(i)) { choose(i) }
+                }
+            } label: {
+                Text(current >= 0 && current < g.angleAssetIDs.count ? g.displayName(current) : "None")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.text)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+    }
+
     @ViewBuilder private func transitionSection(_ c: Clip) -> some View {
         let p = model.project
         let before = p.previous(touching: c)

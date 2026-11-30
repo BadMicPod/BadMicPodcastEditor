@@ -1061,6 +1061,25 @@ final class TimelineCanvas: NSView {
             if !model.selection.contains(h.clip.id) { model.selection = model.project.linked([h.clip.id]) }
             let t = model.playhead
             menu.addItem(ActionItem("Split at Playhead", enabled: t > h.clip.start && t < h.clip.end) { model.splitAtPlayhead() })
+            if let gid = h.clip.multicamGroupID, h.clip.kind == .video,
+               let group = model.project.multicamGroup(gid), group.allAngleAudio == true {
+                // Several selected multicam clips take the same angle at once, as in Final Cut.
+                let ids = model.selection
+                let shownVideo = h.clip.multicamAngle ?? 0
+                let soundNow = model.activeAudioAngle(groupID: gid, at: h.clip.start) ?? -1
+                for (title, current, video) in [("Active Video Angle", shownVideo, true), ("Active Audio Angle", soundNow, false)] {
+                    let submenu = NSMenu()
+                    for i in group.angleAssetIDs.indices {
+                        submenu.addItem(ActionItem(group.displayName(i), checked: current == i) {
+                            model.setActiveAngle(clipIDs: ids, video: video ? i : nil, audio: video ? nil : i)
+                        })
+                    }
+                    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                    item.submenu = submenu
+                    menu.addItem(item)
+                }
+                menu.addItem(.separator())
+            }
             if let group = h.clip.multicamGroupID, h.clip.kind == .video,
                let cut = model.project.multicamThroughEdits().first(where: { $0.groupID == group && abs($0.time - h.clip.start) < 1e-6 }) {
                 // A through edit at this clip's start: Delete takes it out, the same as this does.

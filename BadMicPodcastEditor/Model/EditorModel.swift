@@ -2277,6 +2277,25 @@ final class EditorModel: ObservableObject {
         return done
     }
 
+    /// Sets the active video and/or audio angle of the selected multicam clips, each over its own stretch.
+    /// Works on several clips and several groups at once, in one undo step.
+    func setActiveAngle(clipIDs: Set<UUID>, video: Int? = nil, audio: Int? = nil) {
+        let windows = project.clips.filter { clipIDs.contains($0.id) && $0.kind == .video && $0.multicamCommon != nil }
+        guard !windows.isEmpty else { return }
+        mutate { p in
+            for w in windows {
+                guard let gid = w.multicamGroupID, let wc = w.multicamCommon,
+                      let g = p.multicamGroup(gid), g.allAngleAudio == true else { continue }
+                if let video, g.angleAssetIDs.indices.contains(video) {
+                    p.setEdits(groupID: gid, from: wc, to: wc + w.duration, videoAngle: video, audioAngles: nil)
+                }
+                if let audio, g.angleAssetIDs.indices.contains(audio) {
+                    p.setEdits(groupID: gid, from: wc, to: wc + w.duration, videoAngle: nil, audioAngles: [audio])
+                }
+            }
+        }
+    }
+
     /// Shows a through edit rolled by `seconds` while the mouse is down: nothing is recorded yet. Each call
     /// starts from the project as it was when the roll began, so the preview follows the mouse exactly.
     func previewRollThroughEdit(groupID: UUID, at time: Double, by seconds: Double) {
