@@ -121,6 +121,8 @@ struct Clip: Identifiable, Codable, Hashable {
     var multicamGroupID: UUID?
     /// Which angle of the group is currently shown.
     var multicamAngle: Int?
+    /// Multicam, all-angle groups: where this clip starts in the multicam clip's own time.
+    var multicamCommon: Double?
 
     var isMulticam: Bool { multicamGroupID != nil }
 
@@ -153,6 +155,7 @@ struct Clip: Identifiable, Codable, Hashable {
 
     mutating func trimHead(to t: Double) {
         let d = t - start
+        if let common = multicamCommon { multicamCommon = common + d }
         let newSource = sourceTime(at: t)
         start = t
         duration -= d
@@ -198,6 +201,7 @@ extension Clip {
         captioned = try c.decodeIfPresent(Bool.self, forKey: .captioned)
         multicamGroupID = try c.decodeIfPresent(UUID.self, forKey: .multicamGroupID)
         multicamAngle = try c.decodeIfPresent(Int.self, forKey: .multicamAngle)
+        multicamCommon = try c.decodeIfPresent(Double.self, forKey: .multicamCommon)
     }
 }
 
@@ -1109,8 +1113,166 @@ extension Project {
     /// Writes each group's edit list from its clips. Called whenever the project is changed or opened.
     mutating func refreshMulticamEdits() {
         guard let groups = multicamGroups, !groups.isEmpty else { return }
-        let fresh = groups.map { derivedMulticamEdits(groupID: $0.id) }
-        for i in groups.indices { multicamGroups![i].edits = fresh[i] }
+        for i in groups.indices {
+            let id = groups[i].id
+            // Clips saved before the group's own time was kept: take it from where each clip shows.
+            for j in clips.indices where clips[j].multicamGroupID == id && clips[j].kind == .video && clips[j].multicamCommon == nil {
+                let angle = clips[j].multicamAngle ?? 0
+                let offset = groups[i].syncOffsets.indices.contains(angle) ? groups[i].syncOffsets[angle] : 0
+                clips[j].multicamCommon = clips[j].sourceStart - offset
+            }
+            if groups[i].allAngleAudio == true {
+                // The edit list is the truth for these groups; it's read from the clips only once, when first kept.
+                if groups[i].edits == nil { multicamGroups![i].edits = derivedMulticamEdits(groupID: id) }
+                rebuildMulticamClips(groupID: id)
+            } else {
+                multicamGroups![i].edits = derivedMulticamEdits(groupID: id)
+            }
+        }
+    }
+
+    /// Makes a group's clips match its edit list. Each timeline clip is a window onto the multicam clip's own
+    /// time: the list says which angle shows and plays at each point, and the window is cut to match. A clip
+    /// that already exists keeps its id, so connected clips and settings stay attached.
+    mutating func rebuildMulticamClips(groupID: UUID) {
+        guard let g = multicamGroup(groupID), g.allAngleAudio == true, let edits = g.edits else { return }
+        let old = clips.filter { $0.multicamGroupID == groupID }
+        let windows = old.filter { $0.kind == .video && $0.multicamCommon != nil }.sorted { $0.start < $1.start }
+        let byID = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
+        var fresh: [Clip] = []
+        let sorted = edits.sorted { $0.start < $1.start }
+        // Pictures: the window, cut only where the list changes the picture angle.
+        for w in windows {
+            guard let wc = w.multicamCommon else { continue }
+            for (a, b, angle) in Self.runs(sorted, from: wc, to: wc + w.duration, value: { $0.videoAngle })
+            where g.angleAssetIDs.indices.contains(angle) {
+                let (lo, hi) = clipped(a, b, angle: angle, group: g, assets: byID)
+                guard hi - lo > 1e-6 else { continue }
+                var piece = w
+                piece.id = UUID()
+                piece.start = w.start + (lo - wc)
+                piece.duration = hi - lo
+                piece.multicamCommon = lo
+                piece.assetID = g.angleAssetIDs[angle]
+                piece.multicamAngle = angle
+                piece.sourceStart = max(0, lo + g.syncOffsets[angle])
+                fresh.append(piece)
+            }
+        }
+        // Sound: each angle's sound across each window, on its own track, cut only where it turns on or off.
+        for k in g.angleAssetIDs.indices where byID[g.angleAssetIDs[k]]?.hasAudio == true {
+            ensureAudioTracks(k + 1)
+            for w in windows {
+                guard let wc = w.multicamCommon else { continue }
+                for (a, b, audible) in Self.runs(sorted, from: wc, to: wc + w.duration, value: { $0.audioAngles.contains(k) }) {
+                    let (lo, hi) = clipped(a, b, angle: k, group: g, assets: byID)
+                    guard hi - lo > 1e-6 else { continue }
+                    var piece = Clip(trackID: audioTracks[k].id, kind: .audio, assetID: g.angleAssetIDs[k],
+                                     start: w.start + (lo - wc), duration: hi - lo)
+                    piece.multicamGroupID = groupID
+                    piece.multicamAngle = k
+                    piece.multicamCommon = lo
+                    piece.sourceStart = max(0, lo + g.syncOffsets[k] + (g.audioSyncOffsets?[k] ?? 0))
+                    piece.gainDB = audible ? 0 : MulticamAudio.silentDB
+                    fresh.append(piece)
+                }
+            }
+        }
+        // Keep the id of an old clip that the new one replaces on the same angle, where they overlap most.
+        var used = Set<UUID>()
+        for i in fresh.indices {
+            let piece = fresh[i]
+            var best: (id: UUID, overlap: Double)?
+            for o in old where o.kind == piece.kind && o.multicamAngle == piece.multicamAngle && !used.contains(o.id) {
+                let overlap = min(o.end, piece.end) - max(o.start, piece.start)
+                if overlap > 1e-6, best == nil || overlap > best!.overlap { best = (o.id, overlap) }
+            }
+            if let best {
+                fresh[i].id = best.id
+                used.insert(best.id)
+            }
+        }
+        clips.removeAll { $0.multicamGroupID == groupID }
+        clips.append(contentsOf: fresh)
+    }
+
+    /// The stretches of [from, to] (common time) where `value` is the same, as (start, end, value), from edits
+    /// sorted by start. Neighbours with the same value are joined.
+    static func runs<T: Equatable>(_ edits: [MulticamEdit], from: Double, to: Double,
+                                   value: (MulticamEdit) -> T) -> [(Double, Double, T)] {
+        var out: [(Double, Double, T)] = []
+        for e in edits {
+            let a = max(from, e.start)
+            let b = min(to, e.start + e.duration)
+            guard b - a > 1e-6 else { continue }
+            let v = value(e)
+            if let last = out.last, abs(last.1 - a) < 1e-6, last.2 == v {
+                out[out.count - 1].1 = b
+            } else {
+                out.append((a, b, v))
+            }
+        }
+        return out
+    }
+
+    /// The part of [a, b] (common time) that an angle's footage covers.
+    private func clipped(_ a: Double, _ b: Double, angle: Int, group g: MulticamGroup, assets: [UUID: MediaAsset]) -> (Double, Double) {
+        guard let covered = g.coverage(ofAngle: angle, assets: assets) else { return (0, 0) }
+        return (max(a, covered.lowerBound), min(b, covered.upperBound))
+    }
+
+    /// Covers any part of [from, to] that no edit covers yet with picture from `angle`, so a new window onto
+    /// the group shows something everywhere it reaches.
+    mutating func coverEdits(groupID: UUID, from fromTime: Double, to toTime: Double, angle: Int, sound: [Int]) {
+        let from = fromTime + 0, to = toTime + 0
+        guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID }), to > from else { return }
+        var edits = multicamGroups![gi].edits ?? []
+        var cursor = from
+        var gaps: [(Double, Double)] = []
+        for e in edits.sorted(by: { $0.start < $1.start }) where e.start + e.duration > cursor {
+            if e.start > cursor + 1e-6 { gaps.append((cursor, min(e.start, to))) }
+            cursor = max(cursor, e.start + e.duration)
+            if cursor >= to { break }
+        }
+        if cursor < to - 1e-6 { gaps.append((cursor, to)) }
+        for (a, b) in gaps where b - a > 1e-6 {
+            edits.append(MulticamEdit(start: a, duration: b - a, videoAngle: angle, audioAngles: sound))
+        }
+        multicamGroups![gi].edits = edits.sorted { $0.start < $1.start }
+    }
+
+    /// Sets the picture angle and/or the sound angles over a stretch of the group's own time, cutting the
+    /// list at its edges. Neighbours that end up the same are joined.
+    mutating func setEdits(groupID: UUID, from fromTime: Double, to toTime: Double, videoAngle: Int?, audioAngles: [Int]?) {
+        let from = fromTime + 0, to = toTime + 0
+        guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+        var list = multicamGroups![gi].edits ?? []
+        for x in [from, to] {
+            guard let i = list.firstIndex(where: { $0.start < x - 1e-6 && $0.start + $0.duration > x + 1e-6 }) else { continue }
+            let e = list[i]
+            var left = e
+            left.duration = x - e.start
+            var right = e
+            right.start = x
+            right.duration = e.start + e.duration - x
+            list[i] = left
+            list.insert(right, at: i + 1)
+        }
+        for i in list.indices where list[i].start >= from - 1e-6 && list[i].start < to - 1e-6 {
+            if let videoAngle { list[i].videoAngle = videoAngle }
+            if let audioAngles { list[i].audioAngles = audioAngles }
+        }
+        var joined: [MulticamEdit] = []
+        for e in list {
+            if var last = joined.last, abs(last.start + last.duration - e.start) < 1e-6,
+               last.videoAngle == e.videoAngle, last.audioAngles == e.audioAngles {
+                last.duration += e.duration
+                joined[joined.count - 1] = last
+            } else {
+                joined.append(e)
+            }
+        }
+        multicamGroups![gi].edits = joined
     }
 
     /// The time span a group's segments cover, and the common-timeline time at its start.
@@ -1121,21 +1283,6 @@ extension Project {
         let angle = first.multicamAngle ?? 0
         guard g.syncOffsets.indices.contains(angle) else { return nil }
         return (first.start, end, first.sourceStart - g.syncOffsets[angle])
-    }
-
-    /// Makes `angle` the audible sound from `from` to `to` in a group with every angle's sound on the timeline.
-    /// Each angle's sound is cut at the edges first, so every angle's pieces line up. `angle` -1 means silence.
-    mutating func setAudibleAngle(groupID: UUID, angle: Int, from: Double, to: Double) {
-        for t in [from, to] {
-            let targets = Set(clips.filter { $0.multicamGroupID == groupID && $0.kind == .audio
-                && $0.start < t - 1e-6 && $0.end > t + 1e-6 }.map(\.id))
-            if !targets.isEmpty { _ = split(ids: targets, at: t) }
-        }
-        for i in clips.indices where clips[i].multicamGroupID == groupID && clips[i].kind == .audio {
-            let middle = (clips[i].start + clips[i].end) / 2
-            guard middle > from, middle < to else { continue }
-            clips[i].gainDB = clips[i].multicamAngle == angle ? 0 : MulticamAudio.silentDB
-        }
     }
 
     mutating func ensureAudioTracks(_ count: Int) {
@@ -1179,6 +1326,8 @@ extension Project {
     /// `seconds`. A clip that would reach before its media starts loses its head instead, so the
     /// footage stays in step with the rest of the timeline.
     mutating func shiftMulticamSource(groupID: UUID, angle: Int, by seconds: Double, audio: Bool?) {
+        // In an all-angle group the clips follow the offsets: the rebuild moves them.
+        guard multicamGroup(groupID)?.allAngleAudio != true else { return }
         for i in clips.indices where clips[i].multicamGroupID == groupID && (clips[i].multicamAngle ?? 0) == angle {
             if let audio, (clips[i].kind == .audio) != audio { continue }
             let target = clips[i].sourceStart + seconds

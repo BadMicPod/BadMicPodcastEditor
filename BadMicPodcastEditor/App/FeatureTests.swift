@@ -387,6 +387,22 @@ enum FeatureTests {
             check("edits: moving the clip on the timeline leaves the angle edits alone",
                   editSummary(model, group.id) == before && before == ["0.0+10.0 v0 a[0]", "10.0+50.0 v1 a[1]", "60.0+40.0 v0 a[0]"],
                   "\(editSummary(model, group.id))")
+            // The list drives the clips: changing it changes what shows.
+            model.mutate { p in p.setEdits(groupID: group.id, from: 20, to: 30, videoAngle: 0, audioAngles: nil) }
+            let shownAt25 = model.project.clips.first { $0.kind == .video && $0.start <= 25 && $0.end > 25 }
+            check("list drives clips: an edit made in the list shows on the timeline",
+                  shownAt25?.multicamAngle == 0 && editSummary(model, group.id).contains("20.0+10.0 v0 a[1]"),
+                  "\(String(describing: shownAt25?.multicamAngle)) \(editSummary(model, group.id))")
+            // A blade inside the multicam clip is a through edit: two windows, the same list.
+            let beforeBlade = editSummary(model, group.id)
+            if let pictureAt40 = model.project.clips.first(where: { $0.kind == .video && $0.start <= 40 && $0.end > 40 }) {
+                model.split(clip: pictureAt40.id, at: 40)
+            }
+            let around40 = model.project.clips.filter { $0.kind == .video && $0.start < 40 + 1e-6 && $0.end > 40 - 1e-6 }
+            check("through edit: a blade keeps the angle edits and both sides show the same angle",
+                  editSummary(model, group.id) == beforeBlade && around40.count == 2
+                      && Set(around40.compactMap(\.multicamAngle)).count == 1,
+                  "\(around40.count) pieces, list \(editSummary(model, group.id))")
             let encoder = JSONEncoder()
             if let data = try? encoder.encode(model.project),
                let back = try? JSONDecoder().decode(Project.self, from: data) {
@@ -402,7 +418,9 @@ enum FeatureTests {
                         check("old projects open without an edit list", opened.multicamGroup(group.id)?.edits == nil)
                         opened.refreshMulticamEdits()
                         check("old projects get their edit list when opened",
-                              (opened.multicamGroup(group.id)?.edits?.count ?? 0) == 3)
+                              !(opened.multicamGroup(group.id)?.edits ?? []).isEmpty
+                                  && opened.multicamGroup(group.id)?.edits == model.project.multicamGroup(group.id)?.edits,
+                              "\(editSummary(model, group.id)) vs \(String(describing: opened.multicamGroup(group.id)?.edits))")
                     } else {
                         check("old projects open without an edit list", false, "couldn't read the stripped file")
                     }

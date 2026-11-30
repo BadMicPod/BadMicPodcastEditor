@@ -2065,16 +2065,11 @@ final class EditorModel: ObservableObject {
         v.sourceStart = offset0 + lower
         var clips: [Clip] = [v]
         if group.allAngleAudio == true {
-            // Every angle's sound goes on its own track. The first angle's is audible to start with.
-            mutate { $0.ensureAudioTracks(group.angleAssetIDs.count) }
-            for (k, id) in group.angleAssetIDs.enumerated() where project.asset(id)?.hasAudio == true {
-                if var clip = project.masterAudioClip(groupID: groupID, angle: k, track: k, start: start,
-                                                      duration: dur, common: lower) {
-                    clip.gainDB = k == 0 ? 0 : MulticamAudio.silentDB
-                    clips.append(clip)
-                }
-            }
-            insert(clips)
+            // The edit list starts on the first angle, with its sound audible; the clip is a window onto it.
+            let sound = firstAsset.hasAudio ? [0] : []
+            mutate { p in p.coverEdits(groupID: groupID, from: lower, to: lower + dur, angle: 0, sound: sound) }
+            v.multicamCommon = lower
+            insert([v])
             return
         }
         // With master audio, the picture carries no sound of its own: the masters play underneath.
@@ -2121,16 +2116,8 @@ final class EditorModel: ObservableObject {
             confidence = results[1].confidence
         }
         mutate { p in
+            // In an all-angle group the new camera's sound is made by the rebuild, silent until chosen.
             p.appendMulticamAngle(groupID: groupID, asset: asset, offset: offset, confidence: confidence)
-            guard p.multicamGroup(groupID)?.allAngleAudio == true, asset.hasAudio,
-                  let span = p.groupSpan(groupID: groupID) else { return }
-            let k = (p.multicamGroup(groupID)?.angleAssetIDs.count ?? 1) - 1
-            p.ensureAudioTracks(k + 1)
-            if var clip = p.masterAudioClip(groupID: groupID, angle: k, track: k, start: span.start,
-                                            duration: span.end - span.start, common: span.common) {
-                clip.gainDB = MulticamAudio.silentDB
-                p.clips.append(clip)
-            }
         }
         return true
     }
@@ -2148,6 +2135,24 @@ final class EditorModel: ObservableObject {
     func removeMulticamAngle(groupID: UUID, angle: Int) -> Int? {
         guard let group = project.multicamGroup(groupID), angle > 0, angle < group.angleAssetIDs.count,
               group.angleAssetIDs.count > 2 else { return nil }
+        if group.allAngleAudio == true {
+            // The edit list changes: the removed camera's pictures fall back to the reference, and its sound
+            // hands over to the reference where it was playing.
+            let showing = project.clips.filter { $0.multicamGroupID == groupID && $0.kind == .video && $0.multicamAngle == angle }.count
+            mutate { p in
+                guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
+                p.multicamGroups![gi].edits = (p.multicamGroups![gi].edits ?? []).map { edit in
+                    var e = edit
+                    e.videoAngle = e.videoAngle == angle ? 0 : (e.videoAngle > angle ? e.videoAngle - 1 : e.videoAngle)
+                    var sound = e.audioAngles.filter { $0 != angle }.map { $0 > angle ? $0 - 1 : $0 }
+                    if e.audioAngles.contains(angle) && sound.isEmpty { sound = [0] }
+                    e.audioAngles = Array(Set(sound)).sorted()
+                    return e
+                }
+                p.multicamGroups![gi].removeAngle(angle)
+            }
+            return showing
+        }
         var fellBack = 0
         mutate { p in
             guard let gi = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) else { return }
@@ -2200,6 +2205,14 @@ final class EditorModel: ObservableObject {
             for i in p.clips.indices where p.clips[i].multicamGroupID == groupID {
                 if let shown = p.clips[i].multicamAngle, newPosition.indices.contains(shown) {
                     p.clips[i].multicamAngle = newPosition[shown]
+                }
+            }
+            if let edits = p.multicamGroups![gi].edits {
+                p.multicamGroups![gi].edits = edits.map { edit in
+                    var e = edit
+                    if newPosition.indices.contains(e.videoAngle) { e.videoAngle = newPosition[e.videoAngle] }
+                    e.audioAngles = e.audioAngles.map { newPosition.indices.contains($0) ? newPosition[$0] : $0 }.sorted()
+                    return e
                 }
             }
             p.multicamGroups![gi].reorderAngles(order)
@@ -2365,23 +2378,17 @@ final class EditorModel: ObservableObject {
             }
             return
         }
-        let clipID = c.id
         let hasSound = assets[newAsset]?.hasAudio ?? false
         if isPlaying, liveSwitchUndoBase == nil { liveSwitchUndoBase = undoStack.count }
+        // The change is made to the group's edit list, in its own time; the clips are rebuilt from it.
+        let commonFrom = (c.multicamCommon ?? 0) + (from - c.start)
+        let commonTo = commonFrom + (to - from)
         mutate { p in
             if scope != .audioOnly {
-                guard let original = p.clips.first(where: { $0.id == clipID }) else { return }
-                var middle: Set<UUID> = [clipID]
-                if from > original.start + 0.5 / fps { middle = p.split(ids: middle, at: from) }
-                if to < original.end - 0.5 / fps, !middle.isEmpty { _ = p.split(ids: middle, at: to) }
-                for i in p.clips.indices where middle.contains(p.clips[i].id) {
-                    p.clips[i].assetID = newAsset
-                    p.clips[i].multicamAngle = angle
-                    p.clips[i].sourceStart = max(0, p.clips[i].sourceStart - oldOffset + newOffset)
-                }
+                p.setEdits(groupID: group.id, from: commonFrom, to: commonTo, videoAngle: angle, audioAngles: nil)
             }
             if scope != .videoOnly {
-                p.setAudibleAngle(groupID: group.id, angle: hasSound ? angle : -1, from: from, to: to)
+                p.setEdits(groupID: group.id, from: commonFrom, to: commonTo, videoAngle: nil, audioAngles: hasSound ? [angle] : [])
             }
         }
     }
