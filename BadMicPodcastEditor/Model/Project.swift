@@ -123,6 +123,9 @@ struct Clip: Identifiable, Codable, Hashable {
     var multicamAngle: Int?
     /// Multicam, all-angle groups: where this clip starts in the multicam clip's own time.
     var multicamCommon: Double?
+    /// Multicam: which window onto the multicam clip this piece belongs to. A cut the editor makes on the
+    /// timeline starts a new window; a cut the angle edits make does not.
+    var multicamWindow: UUID?
 
     var isMulticam: Bool { multicamGroupID != nil }
 
@@ -202,6 +205,7 @@ extension Clip {
         multicamGroupID = try c.decodeIfPresent(UUID.self, forKey: .multicamGroupID)
         multicamAngle = try c.decodeIfPresent(Int.self, forKey: .multicamAngle)
         multicamCommon = try c.decodeIfPresent(Double.self, forKey: .multicamCommon)
+        multicamWindow = try c.decodeIfPresent(UUID.self, forKey: .multicamWindow)
     }
 }
 
@@ -722,6 +726,7 @@ extension Project {
                     right.id = UUID()
                     right.linkID = nil
                     right.fadeIn = 0
+                    if right.kind == .video, right.multicamGroupID != nil { right.multicamWindow = UUID() }
                     right.trimHead(to: m.end)
                     c.fadeOut = 0
                     c.trimTail(to: m.start)
@@ -752,6 +757,9 @@ extension Project {
             var right = c
             right.id = UUID()
             right.fadeIn = 0
+            // A cut on the timeline inside a multicam window: the pieces from the cut on are a new window.
+            let newWindow = UUID()
+            if right.kind == .video, right.multicamGroupID != nil { right.multicamWindow = newWindow }
             right.trimHead(to: t)
             if let l = c.linkID {
                 let mapped = linkMap[l] ?? UUID()
@@ -762,6 +770,9 @@ extension Project {
             clips[i].trimTail(to: t)
             clips.append(right)
             created.insert(right.id)
+            if c.kind == .video, c.multicamGroupID != nil, let oldWindow = c.multicamWindow {
+                startWindow(after: t, from: oldWindow, to: newWindow)
+            }
         }
         return created
     }
@@ -1062,6 +1073,16 @@ extension Project {
     }
 }
 
+/// A cut inside a multicam clip where both sides continue from the same multicam clip.
+struct MulticamThroughEdit: Hashable {
+    var groupID: UUID
+    /// The piece on the left of the cut, and the piece on its right.
+    var left: UUID
+    var right: UUID
+    /// Where the cut is on the timeline.
+    var time: Double
+}
+
 /// One stretch of a multicam clip that shows one picture angle and plays one set of sound angles.
 /// `start` is in the multicam clip's own time, so moving or trimming the clip on the timeline leaves it alone.
 struct MulticamEdit: Codable, Hashable {
@@ -1121,6 +1142,9 @@ extension Project {
                 let offset = groups[i].syncOffsets.indices.contains(angle) ? groups[i].syncOffsets[angle] : 0
                 clips[j].multicamCommon = clips[j].sourceStart - offset
             }
+            for j in clips.indices where clips[j].multicamGroupID == id && clips[j].kind == .video && clips[j].multicamWindow == nil {
+                clips[j].multicamWindow = UUID()
+            }
             if groups[i].allAngleAudio == true {
                 // The edit list is the truth for these groups; it's read from the clips only once, when first kept.
                 if groups[i].edits == nil { multicamGroups![i].edits = derivedMulticamEdits(groupID: id) }
@@ -1137,7 +1161,35 @@ extension Project {
     mutating func rebuildMulticamClips(groupID: UUID) {
         guard let g = multicamGroup(groupID), g.allAngleAudio == true, let edits = g.edits else { return }
         let old = clips.filter { $0.multicamGroupID == groupID }
-        let windows = old.filter { $0.kind == .video && $0.multicamCommon != nil }.sorted { $0.start < $1.start }
+        // A window is the set of pieces that share it; its extent is theirs. Each piece is a template for its own cut.
+        var pieceKeys: [UUID] = []
+        var piecesOf: [UUID: [Clip]] = [:]
+        for o in old where o.kind == .video && o.multicamCommon != nil {
+            let key = o.multicamWindow ?? o.id
+            if piecesOf[key] == nil { pieceKeys.append(key) }
+            piecesOf[key, default: []].append(o)
+        }
+        // Pieces that meet on the timeline and on the footage are one window. Where they don't (a piece was
+        // removed, or the window was cut), each run is its own window.
+        let windows: [Clip] = pieceKeys.flatMap { key -> [Clip] in
+            guard let all = piecesOf[key]?.sorted(by: { $0.start < $1.start }), !all.isEmpty else { return [] }
+            var runs: [[Clip]] = [[all[0]]]
+            for piece in all.dropFirst() {
+                let last = runs[runs.count - 1][runs[runs.count - 1].count - 1]
+                let meets = abs(last.end - piece.start) < 1e-6
+                    && abs((last.multicamCommon ?? 0) + last.duration - (piece.multicamCommon ?? 0)) < 1e-6
+                if meets { runs[runs.count - 1].append(piece) } else { runs.append([piece]) }
+            }
+            return runs.enumerated().map { index, ps in
+                let common = ps.compactMap(\.multicamCommon).min() ?? 0
+                let end = ps.map { ($0.multicamCommon ?? 0) + $0.duration }.max() ?? common
+                var window = ps[0]
+                window.multicamWindow = index == 0 ? key : UUID()
+                window.multicamCommon = common
+                window.duration = end - common
+                return window
+            }
+        }
         let byID = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
         var fresh: [Clip] = []
         let sorted = edits.sorted { $0.start < $1.start }
@@ -1219,6 +1271,83 @@ extension Project {
     private func clipped(_ a: Double, _ b: Double, angle: Int, group g: MulticamGroup, assets: [UUID: MediaAsset]) -> (Double, Double) {
         guard let covered = g.coverage(ofAngle: angle, assets: assets) else { return (0, 0) }
         return (max(a, covered.lowerBound), min(b, covered.upperBound))
+    }
+
+    /// After a cut on the timeline inside a multicam window, the pieces from the cut on belong to a new window.
+    mutating func startWindow(after t: Double, from oldWindow: UUID, to newWindow: UUID) {
+        for i in clips.indices where clips[i].multicamGroupID != nil && clips[i].kind == .video
+            && clips[i].multicamWindow == oldWindow && clips[i].start >= t - 1e-6 {
+            clips[i].multicamWindow = newWindow
+        }
+    }
+
+    /// The cuts inside multicam clips where both sides continue from the same multicam clip: a blade the editor
+    /// made, or an angle change. Each is the start of its right-hand piece.
+    func multicamThroughEdits() -> [MulticamThroughEdit] {
+        let pieces = clips.filter { $0.kind == .video && $0.multicamGroupID != nil && $0.multicamCommon != nil }
+        var out: [MulticamThroughEdit] = []
+        for l in pieces {
+            for r in pieces where r.id != l.id && r.multicamGroupID == l.multicamGroupID && r.trackID == l.trackID
+                && abs(l.end - r.start) < 1e-6
+                && abs((l.multicamCommon ?? 0) + l.duration - (r.multicamCommon ?? 0)) < 1e-6 {
+                out.append(MulticamThroughEdit(groupID: l.multicamGroupID ?? UUID(), left: l.id, right: r.id, time: r.start))
+            }
+        }
+        return out.sorted { $0.time < $1.time }
+    }
+
+    /// Joins the two sides of a through edit: the windows become one, and the angle edits at the cut take the
+    /// left side's values, so the cut is gone. False when there's no through edit at `time`.
+    @discardableResult
+    mutating func rejoinThroughEdit(groupID: UUID, at time: Double) -> Bool {
+        guard let through = multicamThroughEdits().first(where: { $0.groupID == groupID && abs($0.time - time) < 1e-6 }),
+              let left = clips.first(where: { $0.id == through.left }),
+              let right = clips.first(where: { $0.id == through.right }) else { return false }
+        if let lw = left.multicamWindow, let rw = right.multicamWindow, lw != rw {
+            for i in clips.indices where clips[i].multicamGroupID == groupID && clips[i].multicamWindow == rw {
+                clips[i].multicamWindow = lw
+            }
+        }
+        if let common = right.multicamCommon, let list = multicamGroup(groupID)?.edits,
+           let before = list.first(where: { abs($0.start + $0.duration - common) < 1e-6 }),
+           let after = list.first(where: { abs($0.start - common) < 1e-6 }) {
+            setEdits(groupID: groupID, from: after.start, to: after.start + after.duration,
+                     videoAngle: before.videoAngle, audioAngles: before.audioAngles)
+        }
+        return true
+    }
+
+    /// Rolls a through edit by `seconds`: the cut moves, and both sides keep their footage. False when there's
+    /// no through edit at `time`, or a side would be too short.
+    @discardableResult
+    mutating func rollThroughEdit(groupID: UUID, at time: Double, by seconds: Double) -> Bool {
+        guard let through = multicamThroughEdits().first(where: { $0.groupID == groupID && abs($0.time - time) < 1e-6 }),
+              let li = clips.firstIndex(where: { $0.id == through.left }),
+              let ri = clips.firstIndex(where: { $0.id == through.right }) else { return false }
+        let left = clips[li], right = clips[ri]
+        let shortest = 1 / fps
+        guard left.duration + seconds >= shortest, right.duration - seconds >= shortest else { return false }
+        if left.multicamWindow != right.multicamWindow {
+            // Two windows: the left one ends later and the right one starts later, on the same footage.
+            clips[li].duration += seconds
+            clips[ri].start += seconds
+            clips[ri].duration -= seconds
+            clips[ri].multicamCommon = (right.multicamCommon ?? 0) + seconds
+        } else {
+            // An angle change inside one window: move the edit boundary in the group's own time.
+            moveEditBoundary(groupID: groupID, at: right.multicamCommon ?? 0, by: seconds)
+        }
+        return true
+    }
+
+    private mutating func moveEditBoundary(groupID: UUID, at common: Double, by seconds: Double) {
+        guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID }), var list = multicamGroups![gi].edits,
+              let i = list.firstIndex(where: { abs($0.start + $0.duration - common) < 1e-6 }),
+              let j = list.firstIndex(where: { abs($0.start - common) < 1e-6 }) else { return }
+        list[i].duration += seconds
+        list[j].start += seconds
+        list[j].duration -= seconds
+        multicamGroups![gi].edits = list
     }
 
     /// Covers any part of [from, to] that no edit covers yet with picture from `angle`, so a new window onto

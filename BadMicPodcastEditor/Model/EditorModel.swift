@@ -2260,6 +2260,22 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Joins the two sides of a multicam through edit, in one undo step. False when there's no such cut there.
+    @discardableResult
+    func rejoinThroughEdit(groupID: UUID, at time: Double) -> Bool {
+        var done = false
+        mutate { p in done = p.rejoinThroughEdit(groupID: groupID, at: time) }
+        return done
+    }
+
+    /// Rolls a multicam through edit by `seconds`, in one undo step.
+    @discardableResult
+    func rollThroughEdit(groupID: UUID, at time: Double, by seconds: Double) -> Bool {
+        var done = false
+        mutate { p in done = p.rollThroughEdit(groupID: groupID, at: time, by: seconds) }
+        return done
+    }
+
     /// Lines every angle up by timecode, moving the footage already on the timeline in one undo step.
     /// Returns false (and changes nothing) when an angle has no timecode.
     @discardableResult

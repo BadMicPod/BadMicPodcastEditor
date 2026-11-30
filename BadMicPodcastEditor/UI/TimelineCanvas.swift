@@ -1030,6 +1030,11 @@ final class TimelineCanvas: NSView {
             if !model.selection.contains(h.clip.id) { model.selection = model.project.linked([h.clip.id]) }
             let t = model.playhead
             menu.addItem(ActionItem("Split at Playhead", enabled: t > h.clip.start && t < h.clip.end) { model.splitAtPlayhead() })
+            if let group = h.clip.multicamGroupID, h.clip.kind == .video,
+               let cut = model.project.multicamThroughEdits().first(where: { $0.groupID == group && abs($0.time - h.clip.start) < 1e-6 }) {
+                // A through edit at this clip's start: Delete takes it out, the same as this does.
+                menu.addItem(ActionItem("Rejoin Through Edit") { _ = model.rejoinThroughEdit(groupID: cut.groupID, at: cut.time) })
+            }
             menu.addItem(ActionItem("Detach Audio", enabled: model.selectionIsLinked) { model.detachAudio() })
             menu.addItem(ActionItem("Reveal in Media", enabled: h.clip.assetID.flatMap { model.project.asset($0) } != nil) { model.revealInMedia(h.clip.id) })
             if h.clip.kind.usesSource {
@@ -1340,6 +1345,19 @@ final class TimelineCanvas: NSView {
         for c in ghosts {
             drawClip(c, ctx: ctx, alpha: 0.55)
         }
+
+        // Through edits: a dotted line on every cut inside a multicam clip.
+        ctx.saveGState()
+        ctx.setStrokeColor(Theme.NS.ink(0.5).cgColor)
+        ctx.setLineWidth(1)
+        ctx.setLineDash(phase: 0, lengths: [3, 3])
+        for cut in project.multicamThroughEdits() {
+            guard let right = project.clips.first(where: { $0.id == cut.right }), let r = rect(for: right) else { continue }
+            ctx.move(to: CGPoint(x: r.minX, y: r.minY + 4))
+            ctx.addLine(to: CGPoint(x: r.minX, y: r.maxY - 4))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
 
         // Transitions: a hatched block over the stretch each one covers.
         for b in project.clips where b.transitionIn != nil && !lifted.contains(b.id) {

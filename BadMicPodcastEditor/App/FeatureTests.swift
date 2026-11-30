@@ -432,6 +432,54 @@ enum FeatureTests {
             }
         }
 
+        // Through edits: a cut inside a multicam clip where both sides continue. Dotted, rolled as one, rejoined by Delete.
+        func videoPieces(_ model: EditorModel) -> [Clip] {
+            model.project.clips.filter { $0.kind == .video }.sorted { $0.start < $1.start }
+        }
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            check("through edits: none before a cut", model.project.multicamThroughEdits().isEmpty)
+            model.seek(to: 40)
+            model.splitAtPlayhead()
+            let cuts = model.project.multicamThroughEdits()
+            check("through edits: a blade is one through edit at 40",
+                  cuts.count == 1 && abs((cuts.first?.time ?? -1) - 40) < 1e-6, "\(cuts.map(\.time))")
+
+            // Roll: the cut moves, and both sides keep their footage.
+            let rolled = model.rollThroughEdit(groupID: group.id, at: 40, by: 5)
+            let rollPieces = videoPieces(model)
+            check("roll: the cut moves to 45 and the footage stays continuous",
+                  rolled && rollPieces.count == 2 && abs(rollPieces[0].end - 45) < 1e-6
+                      && abs(rollPieces[1].start - 45) < 1e-6 && abs(rollPieces[1].sourceStart - 45) < 1e-6
+                      && abs(rollPieces[1].duration - 55) < 1e-6 && abs(rollPieces[0].sourceStart) < 1e-6,
+                  rollPieces.map { "[\($0.start)+\($0.duration) src \($0.sourceStart)]" }.joined(separator: " "))
+            check("roll: a side can't go below a frame", !model.rollThroughEdit(groupID: group.id, at: 45, by: -200))
+            model.undo()
+            check("roll: undo puts the cut back at 40", videoPieces(model).first.map { abs($0.end - 40) < 1e-6 } == true)
+
+            // Delete: the two sides rejoin into one piece.
+            check("rejoin: Delete takes the cut out", model.rejoinThroughEdit(groupID: group.id, at: 40))
+            check("rejoin: one piece covers the whole clip again",
+                  videoPieces(model).count == 1 && abs((videoPieces(model).first?.duration ?? 0) - 100) < 1e-6,
+                  "\(videoPieces(model).count) pieces")
+            check("rejoin: no through edit is left", model.project.multicamThroughEdits().isEmpty)
+        }
+        // An angle change is a cut too: rolling it moves the change in the list, and rejoining it takes the change out.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let angleCut = model.project.multicamThroughEdits()
+            check("through edits: an angle change is a through edit", angleCut.count == 2, "\(angleCut.map(\.time))")
+            check("roll: an angle change rolls with the list",
+                  model.rollThroughEdit(groupID: group.id, at: 10, by: 2)
+                      && videoPieces(model).contains { $0.multicamAngle == 1 && abs($0.start - 12) < 1e-6 && abs($0.sourceStart - 12) < 1e-6 }
+                      && (model.project.multicamGroup(group.id)?.edits ?? []).contains { abs($0.start - 12) < 1e-6 && $0.videoAngle == 1 })
+            check("rejoin: an angle change can be taken out",
+                  model.rejoinThroughEdit(groupID: group.id, at: 12) && videoPieces(model).count == 1
+                      && videoPieces(model).allSatisfy { $0.multicamAngle == 0 },
+                  "\(videoPieces(model).map { "[\($0.start)+\($0.duration) a\($0.multicamAngle ?? -1)]" })")
+        }
+
         // Collapse: segments keep their footage and timing as normal clips; the group goes.
         if let m = makeGroupModel(offsets: [0, 0]) {
             m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
