@@ -276,6 +276,21 @@ enum FeatureTests {
               "\(String(describing: tc))")
         check("timecode sync needs every angle", MulticamSync.timecodeOffsets(starts: [10, nil]) == nil)
 
+        // Collapse: segments keep their footage and timing as normal clips; the group goes.
+        if let m = makeGroupModel(offsets: [0, 0]) {
+            m.0.switchMulticamAngle(at: 10, to: 1, scope: .videoAndAudio)
+            let before = m.0.project.clips.map { ($0.start, $0.duration, $0.sourceStart, $0.assetID) }
+            m.0.collapseMulticam(groupID: m.1.id)
+            let clips = m.0.project.clips
+            check("collapse: segments become normal clips",
+                  !clips.isEmpty && clips.allSatisfy { $0.multicamGroupID == nil && $0.multicamAngle == nil },
+                  "\(clips.count) clips")
+            check("collapse: footage and timing are kept",
+                  clips.map { ($0.start, $0.duration, $0.sourceStart, $0.assetID) }.elementsEqual(before) { a, b in
+                      abs(a.0 - b.0) < 1e-9 && abs(a.1 - b.1) < 1e-9 && abs(a.2 - b.2) < 1e-9 && a.3 == b.3 })
+            check("collapse: the group is removed", m.0.project.multicamGroups?.isEmpty ?? true)
+        }
+
         checkMulticamPlacement(check)
         return failures == 0
     }

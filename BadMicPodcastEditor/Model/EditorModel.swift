@@ -2041,6 +2041,19 @@ final class EditorModel: ObservableObject {
         insert(clips)
     }
 
+    /// Turns every segment of a multicam group into a normal clip of the angle it shows, keeping its
+    /// grade, transitions and speed. Used before exporting to other apps or using effects multicam doesn't allow.
+    func collapseMulticam(groupID: UUID) {
+        guard project.clips.contains(where: { $0.multicamGroupID == groupID }) else { return }
+        mutate { p in
+            for i in p.clips.indices where p.clips[i].multicamGroupID == groupID {
+                p.clips[i].multicamGroupID = nil
+                p.clips[i].multicamAngle = nil
+            }
+            p.multicamGroups?.removeAll { $0.id == groupID }
+        }
+    }
+
     /// Lines every angle up by timecode, moving the footage already on the timeline in one undo step.
     /// Returns false (and changes nothing) when an angle has no timecode.
     @discardableResult

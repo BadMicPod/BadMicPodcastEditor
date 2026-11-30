@@ -528,6 +528,8 @@ struct MulticamAngleBar: View {
         .padding(6)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.panel.opacity(0.85)))
         .contextMenu {
+            Button("Collapse to Normal Clips") { model.collapseMulticam(groupID: group.id) }
+            Divider()
             Button("Sync All Angles by Timecode") {
                 Task { @MainActor in
                     let done = await model.resyncMulticamByTimecode(groupID: group.id)
