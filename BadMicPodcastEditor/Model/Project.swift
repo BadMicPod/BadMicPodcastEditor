@@ -306,6 +306,18 @@ struct MediaAsset: Identifiable, Codable, Hashable {
     var url: URL { URL(fileURLWithPath: playablePath ?? path) }
 }
 
+/// What one angle of a multicam group looks like on the timeline: its own corrections and volume.
+/// Kept per angle so a switch shows the new angle's own, and switching back brings the old one's back.
+struct AngleLook: Codable, Hashable {
+    var grade: ColorGrade?
+    var transform: ClipTransform?
+    var gainDB = 0.0
+    var fadeIn = 0.0
+    var fadeOut = 0.0
+    var fadeInCurve: FadeCurve?
+    var fadeOutCurve: FadeCurve?
+}
+
 /// A group of camera angles that play together, kept in sync by their offsets.
 struct MulticamGroup: Identifiable, Codable, Hashable {
     var id = UUID()
@@ -331,6 +343,9 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     /// How many angles the angle viewer shows at once (Final Cut's display setting): 2, 4, 9 or 16.
     /// nil picks the smallest that holds every angle, so a normal shoot is one bank.
     var angleBankSize: Int?
+    /// What each angle looks like on the timeline: the corrections and volume made while it shows.
+    /// nil until a picture has been changed; a rebuild gives every piece its angle's own look.
+    var angleLooks: [Int: AngleLook]?
 
     init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil,
          audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil,
@@ -347,6 +362,11 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     func displayName(_ i: Int) -> String {
         if let names = angleNames, names.indices.contains(i), !names[i].isEmpty { return names[i] }
         return "Angle \(i + 1)"
+    }
+
+    /// The look an angle carries on the timeline: its stored one, or untouched defaults.
+    func angleLook(_ angle: Int) -> AngleLook {
+        (angleLooks ?? [:])[angle] ?? AngleLook()
     }
 
     mutating func removeAngle(_ i: Int) {
@@ -1157,11 +1177,41 @@ extension Project {
             if groups[i].allAngleAudio == true {
                 // The edit list is the truth for these groups; it's read from the clips only once, when first kept.
                 if groups[i].edits == nil { multicamGroups![i].edits = derivedMulticamEdits(groupID: id) }
+                harvestAngleLooks(groupID: id)
                 rebuildMulticamClips(groupID: id)
             } else {
                 multicamGroups![i].edits = derivedMulticamEdits(groupID: id)
             }
         }
+    }
+
+    /// Writes one group's pictures' corrections and volume back onto the angle they were made on, just
+    /// before the clips are rebuilt. The rebuild gives every piece its angle's own look, so what the editor
+    /// changed while one angle shows is remembered for it, and the next angle shows its own instead.
+    mutating func harvestAngleLooks(groupID: UUID) {
+        guard let gi = multicamGroups?.firstIndex(where: { $0.id == groupID && $0.allAngleAudio == true }) else { return }
+        // The first time, the pictures decide what each angle's look is; after that only a change the
+        // editor made (a picture that no longer matches its angle's stored look) is taken up.
+        let seeding = multicamGroups![gi].angleLooks == nil
+        var looks = multicamGroups![gi].angleLooks ?? [:]
+        var updated = Set<Int>()
+        var changed = false
+        for c in clips where c.multicamGroupID == groupID && c.kind == .video
+            && c.multicamAngle != nil && c.multicamCommon != nil {
+            guard let a = c.multicamAngle, multicamGroups![gi].angleAssetIDs.indices.contains(a) else { continue }
+            let look = AngleLook(grade: c.grade, transform: c.transform, gainDB: c.gainDB,
+                                 fadeIn: c.fadeIn, fadeOut: c.fadeOut,
+                                 fadeInCurve: c.fadeInCurve, fadeOutCurve: c.fadeOutCurve)
+            if looks[a] == nil {
+                looks[a] = look
+                changed = true
+            } else if !seeding && !updated.contains(a), looks[a] != look {
+                looks[a] = look
+                updated.insert(a)
+                changed = true
+            }
+        }
+        if changed { multicamGroups![gi].angleLooks = looks }
     }
 
     /// Makes a group's clips match its edit list. Each timeline clip is a window onto the multicam clip's own
@@ -1217,6 +1267,16 @@ extension Project {
                 piece.assetID = g.angleAssetIDs[angle]
                 piece.multicamAngle = angle
                 piece.sourceStart = max(0, lo + g.syncOffsets[angle])
+                // The angle's own corrections and volume: a switch shows the new angle's look, not the old's.
+                let look = g.angleLook(angle)
+                piece.grade = look.grade
+                piece.transform = look.transform
+                piece.gainDB = look.gainDB
+                piece.fadeIn = look.fadeIn
+                piece.fadeOut = look.fadeOut
+                piece.fadeInCurve = look.fadeInCurve
+                piece.fadeOutCurve = look.fadeOutCurve
+                piece.clampFades()
                 fresh.append(piece)
             }
         }

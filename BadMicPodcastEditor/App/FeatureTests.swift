@@ -586,6 +586,63 @@ enum FeatureTests {
                   ShortcutAction.bankNext.defaults.contains(KeyCombo("\"", shift: true, option: true)))
         }
 
+        // A switch shows the new angle's own look: corrections and volume stay with the angle they were
+        // made on, and switching back brings them back.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.mutate { p in
+                if let i = p.clips.firstIndex(where: { $0.multicamGroupID == group.id && $0.kind == .video }) {
+                    var g = ColorGrade()
+                    g.exposure = 0.4
+                    p.clips[i].grade = g
+                    p.clips[i].gainDB = -6
+                }
+            }
+            model.seek(to: 20)
+            model.switchMulticamAngle(at: 20, to: 1, scope: .videoAndAudio)
+            let onOne = videoPieces(model).first { $0.multicamAngle == 1 && $0.start <= 20 && $0.end > 20 }
+            check("angle look: the new angle shows its own untouched look",
+                  onOne?.grade == nil && onOne?.gainDB == 0,
+                  "grade \(String(describing: onOne?.grade)) gain \(onOne?.gainDB ?? -999)")
+            // From inside the switched piece: at an edit edge the clip under the playhead is either side.
+            model.seek(to: 30)
+            model.switchMulticamAngle(at: 30, to: 0, scope: .videoAndAudio)
+            let back = videoPieces(model).first { $0.multicamAngle == 0 && $0.start <= 30 && $0.end > 30 }
+            check("angle look: switching back brings the corrections back",
+                  back?.grade?.exposure == 0.4 && back?.gainDB == -6,
+                  "grade \(String(describing: back?.grade)) gain \(back?.gainDB ?? -999)")
+        }
+
+        // A switch keeps what the timeline already holds: markers, the cuts made, other clips, and retiming.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            model.seek(to: 40)
+            model.splitAtPlayhead()
+            model.addMarker()
+            model.mutate { p in
+                // A clip connected beside the multicam clip, on its own track.
+                p.videoTracks.append(Track(kind: .video))
+                let track = p.videoTracks[p.videoTracks.count - 1].id
+                p.clips.append(Clip(trackID: track, kind: .video, assetID: p.assets.first?.id, start: 50, duration: 5))
+                for i in p.clips.indices where p.clips[i].multicamGroupID == group.id && p.clips[i].kind == .video {
+                    p.clips[i].speed = 2
+                }
+            }
+            model.seek(to: 20)
+            model.switchMulticamAngle(at: 20, to: 1, scope: .videoAndAudio)
+            check("a switch keeps the marker",
+                  model.project.markerList.contains { abs($0.time - 40) < 1.0 / model.project.fps },
+                  "\(model.project.markerList.map(\.time))")
+            check("a switch keeps the cut already made",
+                  model.project.multicamThroughEdits().contains { abs($0.time - 40) < 1e-6 },
+                  "\(model.project.multicamThroughEdits().map(\.time))")
+            check("a switch keeps a clip connected beside it",
+                  model.project.clips.contains { $0.start == 50 && $0.duration == 5 && $0.multicamGroupID == nil })
+            let multicamPieces = videoPieces(model).filter { $0.multicamGroupID != nil }
+            check("a switch keeps retiming", multicamPieces.allSatisfy { $0.speed == 2 },
+                  "\(multicamPieces.map { ($0.start, $0.speed) })")
+        }
+
         // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m
