@@ -1309,6 +1309,17 @@ extension Project {
 
     /// The cuts inside multicam clips where both sides continue from the same multicam clip: a blade the editor
     /// made, or an angle change. Each is the start of its right-hand piece.
+
+    /// The label a multicam picture carries on the timeline: "V: <picture angle> | A: <sound angles>".
+    func multicamLabel(for clip: Clip) -> String? {
+        guard clip.kind == .video, let gid = clip.multicamGroupID, let g = multicamGroup(gid), g.allAngleAudio == true,
+              let video = clip.multicamAngle, g.angleAssetIDs.indices.contains(video) else { return nil }
+        let middle = (clip.multicamCommon ?? 0) + clip.duration / 2
+        let sound = (g.edits ?? []).first { $0.start <= middle && middle < $0.start + $0.duration }?.audioAngles ?? []
+        let names = sound.filter { g.angleAssetIDs.indices.contains($0) }.map { g.displayName($0) }
+        return "V: \(g.displayName(video)) | A: \(names.isEmpty ? "none" : names.joined(separator: ", "))"
+    }
+
     func multicamThroughEdits() -> [MulticamThroughEdit] {
         let pieces = clips.filter { $0.kind == .video && $0.multicamGroupID != nil && $0.multicamCommon != nil }
         var out: [MulticamThroughEdit] = []

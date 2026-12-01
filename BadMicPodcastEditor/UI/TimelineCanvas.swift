@@ -1847,7 +1847,7 @@ final class TimelineCanvas: NSView {
             // Files from Finder being dropped have no library item yet: their outline shows the file's name, not "Missing".
             var label = c.assetID == nil && c.kind.usesSource && ghosts.contains(where: { $0.id == c.id })
                 ? (fileGhostLabel ?? "") : model.project.name(of: c)
-            if let name = angleName(c) { label = "Multicam: " + name }
+            if let multicam = model.project.multicamLabel(for: c) { label = multicam }
             if c.isFreeze { label += "   Freeze" } else if abs(c.speed - 1) > 0.001 { label += "   \(Int((c.speed * 100).rounded()))%" }
             if c.isReversed { label += "   Reversed" }
             if c.kind == .audio, abs(c.gainDB) > 0.05, c.multicamGroupID == nil || MulticamAudio.isAudible(c) { label += "   " + formatDB(c.gainDB) }

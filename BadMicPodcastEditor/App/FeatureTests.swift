@@ -512,6 +512,21 @@ enum FeatureTests {
                   (model.project.multicamGroup(group.id)?.edits ?? []).allSatisfy { $0.audioAngles == [1] })
         }
 
+        // Labels: a multicam picture reads "V: <picture> | A: <sound>", and follows the sound when it changes.
+        if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
+            let (model, group) = m
+            let first = videoPieces(model).first
+            check("labels: picture and sound names", first.flatMap { model.project.multicamLabel(for: $0) } == "V: Angle 1 | A: Angle 1",
+                  "\(first.flatMap { model.project.multicamLabel(for: $0) } ?? "nil")")
+            model.setActiveAngle(clipIDs: Set(videoPieces(model).map(\.id)), audio: 1)
+            let relabelled = videoPieces(model).first.flatMap { model.project.multicamLabel(for: $0) }
+            check("labels: the sound name follows the sound", relabelled == "V: Angle 1 | A: Angle 2", "\(relabelled ?? "nil")")
+            model.toggleActiveSound(clipIDs: Set(videoPieces(model).map(\.id)), angle: 0)
+            let both = videoPieces(model).first.flatMap { model.project.multicamLabel(for: $0) }
+            check("labels: two sounds are both named", both == "V: Angle 1 | A: Angle 1, Angle 2", "\(both ?? "nil")")
+            _ = group
+        }
+
         // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m
