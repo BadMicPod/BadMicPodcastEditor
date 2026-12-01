@@ -211,8 +211,9 @@ enum KeyCommands {
         if let combo, combo.option, !combo.command, !combo.control, !combo.shift,
            let n = Int(combo.key), (1...9).contains(n), keys.action(for: combo) == nil {
             guard UserDefaults.standard.object(forKey: "multicamAngleKeysEnabled") as? Bool ?? true else { return false }
-            guard model.multicamClipAtPlayhead != nil else { return false }
-            model.switchMulticamSegment(to: n - 1)
+            guard let mc = model.multicamClipAtPlayhead, let group = model.project.multicamGroup(mc.multicamGroupID) else { return false }
+            // The key picks angle N of the bank on show, as in Final Cut; a key with no angle does nothing.
+            if let angle = model.bankAngle(forNumber: n, in: group) { model.switchMulticamSegment(to: angle) }
             return true
         }
 
@@ -223,9 +224,10 @@ enum KeyCommands {
         return true
     }
 
-    private static func switchMulticamAngle(_ model: EditorModel, _ angle: Int) {
+    private static func switchMulticamAngle(_ model: EditorModel, _ keyNumber: Int) {
         guard UserDefaults.standard.object(forKey: "multicamAngleKeysEnabled") as? Bool ?? true else { return }
-        guard let mc = model.multicamClipAtPlayhead, let group = model.project.multicamGroup(mc.multicamGroupID), angle < group.angleAssetIDs.count else { return }
+        guard let mc = model.multicamClipAtPlayhead, let group = model.project.multicamGroup(mc.multicamGroupID),
+              let angle = model.bankAngle(forNumber: keyNumber + 1, in: group) else { return }
         model.switchMulticamAngle(at: model.playhead, to: angle)
     }
 
@@ -259,6 +261,10 @@ enum KeyCommands {
         case .multicamAngle7: switchMulticamAngle(model, 6)
         case .multicamAngle8: switchMulticamAngle(model, 7)
         case .multicamAngle9: switchMulticamAngle(model, 8)
+        case .bankPrevious:
+            if let mc = model.multicamClipAtPlayhead, let g = model.project.multicamGroup(mc.multicamGroupID) { model.previousAngleBank(of: g) }
+        case .bankNext:
+            if let mc = model.multicamClipAtPlayhead, let g = model.project.multicamGroup(mc.multicamGroupID) { model.nextAngleBank(of: g) }
         case .split: model.splitAtPlayhead()
         case .addDissolve: model.addTransitionAtPlayhead()
         case .detachAudio: model.detachAudio()

@@ -113,6 +113,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
     case zoomIn, zoomOut, zoomToFit, snapping, sticky, skimming, audioScrubbing
     case multicamAngle1, multicamAngle2, multicamAngle3, multicamAngle4, multicamAngle5,
          multicamAngle6, multicamAngle7, multicamAngle8, multicamAngle9
+    case bankPrevious, bankNext
 
     var id: String { rawValue }
 
@@ -171,6 +172,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .multicamAngle7: "Multicam Angle 7"
         case .multicamAngle8: "Multicam Angle 8"
         case .multicamAngle9: "Multicam Angle 9"
+        case .bankPrevious: "Previous Angle Bank"
+        case .bankNext: "Next Angle Bank"
         }
     }
 
@@ -186,7 +189,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .selectTool, .cutTool: .tools
         case .split, .addDissolve, .detachAudio, .duplicate, .freezeFrame, .reverse, .copyGrade, .pasteGrade, .delete, .rippleDelete, .rippleTrimStart, .rippleTrimEnd, .addText, .revealInMedia: .clip
         case .addMarker, .setIn, .setOut, .clearInOut: .mark
-        case .zoomIn, .zoomOut, .zoomToFit, .snapping, .sticky, .skimming, .audioScrubbing: .view
+        case .zoomIn, .zoomOut, .zoomToFit, .snapping, .sticky, .skimming, .audioScrubbing, .bankPrevious, .bankNext: .view
         case .multicamAngle1, .multicamAngle2, .multicamAngle3, .multicamAngle4, .multicamAngle5,
              .multicamAngle6, .multicamAngle7, .multicamAngle8, .multicamAngle9: .clip
         }
@@ -198,7 +201,8 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .playPause, .stepBack, .stepForward, .previousEdit, .nextEdit, .goToStart, .goToEnd, .loop, .fullScreenViewer,
              .selectTool, .cutTool,
              .multicamAngle1, .multicamAngle2, .multicamAngle3, .multicamAngle4, .multicamAngle5,
-             .multicamAngle6, .multicamAngle7, .multicamAngle8, .multicamAngle9: false
+             .multicamAngle6, .multicamAngle7, .multicamAngle8, .multicamAngle9,
+             .bankPrevious, .bankNext: false
         default: true
         }
     }
@@ -259,6 +263,10 @@ enum ShortcutAction: String, CaseIterable, Identifiable, Codable {
         case .multicamAngle7: [KeyCombo("7")]
         case .multicamAngle8: [KeyCombo("8")]
         case .multicamAngle9: [KeyCombo("9")]
+        // Final Cut's bank keys, Option-Shift-; and Option-Shift-'. The event's character carries the
+        // shift (":" and """), so both the shifted and the plain character are offered.
+        case .bankPrevious: [KeyCombo(":", shift: true, option: true), KeyCombo(";", shift: true, option: true)]
+        case .bankNext: [KeyCombo("\"", shift: true, option: true), KeyCombo("'", shift: true, option: true)]
         }
     }
 }

@@ -328,6 +328,9 @@ struct MulticamGroup: Identifiable, Codable, Hashable {
     /// The angle edits on the timeline, in order, as Final Cut keeps them: one per run of a picture angle
     /// and sound set. Kept in step with the clips; old projects get it when they open.
     var edits: [MulticamEdit]?
+    /// How many angles the angle viewer shows at once (Final Cut's display setting): 2, 4, 9 or 16.
+    /// nil picks the smallest that holds every angle, so a normal shoot is one bank.
+    var angleBankSize: Int?
 
     init(name: String, angleAssetIDs: [UUID], syncOffsets: [Double]? = nil,
          audioSyncOffsets: [Double]? = nil, angleNames: [String]? = nil,
@@ -1318,6 +1321,37 @@ extension Project {
         let sound = (g.edits ?? []).first { $0.start <= middle && middle < $0.start + $0.duration }?.audioAngles ?? []
         let names = sound.filter { g.angleAssetIDs.indices.contains($0) }.map { g.displayName($0) }
         return "V: \(g.displayName(video)) | A: \(names.isEmpty ? "none" : names.joined(separator: ", "))"
+    }
+
+    /// The bank sizes Final Cut's angle viewer offers: 2, 4, 9 or 16 angles shown at once.
+    static let angleBankSizes = [2, 4, 9, 16]
+
+    /// How many angles the angle viewer shows at once: the group's own setting, or the smallest of
+    /// Final Cut's sizes that holds every angle.
+    func angleBankSize(of group: MulticamGroup) -> Int {
+        if let size = group.angleBankSize, Self.angleBankSizes.contains(size) { return size }
+        return Self.angleBankSizes.first { $0 >= group.angleAssetIDs.count } ?? 16
+    }
+
+    /// How many banks the angles are laid out in when the viewer shows `angleBankSize(of:)` at a time.
+    func angleBankCount(of group: MulticamGroup) -> Int {
+        let size = angleBankSize(of: group)
+        return max(1, (group.angleAssetIDs.count + size - 1) / size)
+    }
+
+    /// The angles each bank holds, in order, as global angle indices.
+    func angleBankRanges(of group: MulticamGroup) -> [Range<Int>] {
+        let size = angleBankSize(of: group)
+        return (0..<angleBankCount(of: group)).map { $0 * size ..< min(($0 + 1) * size, group.angleAssetIDs.count) }
+    }
+
+    /// The angle a number key picks in `bank`: Final Cut's keys mean "angle N of the current bank",
+    /// and a key with no angle behind it does nothing.
+    func angleInBank(_ bank: Int, number n: Int, of group: MulticamGroup) -> Int? {
+        let size = angleBankSize(of: group)
+        guard n >= 1, n <= min(size, 9) else { return nil }
+        let i = max(0, bank) * size + n - 1
+        return i < group.angleAssetIDs.count ? i : nil
     }
 
     func multicamThroughEdits() -> [MulticamThroughEdit] {

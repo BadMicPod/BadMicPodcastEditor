@@ -66,6 +66,8 @@ final class EditorModel: ObservableObject {
     @Published var selectedCut: MulticamThroughEdit?
     /// The project before a roll drag started, while the drag is previewed.
     private var rollPreviewBase: Project?
+    /// Which bank of angles the angle viewer shows: viewer state, not part of the edit.
+    @Published var angleBank = 0
     /// The caption track's header was clicked: the inspector shows the caption style.
     @Published var captionsFocused = false
     /// A caption to retype: the inspector puts its text field on it.
@@ -2308,6 +2310,38 @@ final class EditorModel: ObservableObject {
                 p.toggleAudioAngle(groupID: gid, from: wc, to: wc + w.duration, angle: angle)
             }
         }
+    }
+
+    /// The bank on show, clamped to the banks this group has.
+    func shownAngleBank(of group: MulticamGroup) -> Int {
+        min(max(angleBank, 0), project.angleBankCount(of: group) - 1)
+    }
+
+    /// Shows one bank of angles in the viewer.
+    func showAngleBank(_ bank: Int, of group: MulticamGroup) {
+        let clamped = min(max(bank, 0), project.angleBankCount(of: group) - 1)
+        guard clamped != angleBank else { return }
+        angleBank = clamped
+    }
+
+    /// The bank before this one (Option-Shift-;), staying on the first.
+    func previousAngleBank(of group: MulticamGroup) { showAngleBank(shownAngleBank(of: group) - 1, of: group) }
+
+    /// The bank after this one (Option-Shift-'), staying on the last.
+    func nextAngleBank(of group: MulticamGroup) { showAngleBank(shownAngleBank(of: group) + 1, of: group) }
+
+    /// How many angles the viewer shows at once: 2, 4, 9 or 16, saved with the project.
+    func setAngleBankSize(_ size: Int, groupID: UUID) {
+        guard Project.angleBankSizes.contains(size) else { return }
+        mutate { p in
+            if let i = p.multicamGroups?.firstIndex(where: { $0.id == groupID }) { p.multicamGroups?[i].angleBankSize = size }
+        }
+        if let g = project.multicamGroup(groupID) { showAngleBank(angleBank, of: g) }
+    }
+
+    /// The angle a number key picks: 1 is the first angle of the bank on show, as in Final Cut.
+    func bankAngle(forNumber n: Int, in group: MulticamGroup) -> Int? {
+        project.angleInBank(shownAngleBank(of: group), number: n, of: group)
     }
 
     /// Shows a through edit rolled by `seconds` while the mouse is down: nothing is recorded yet. Each call

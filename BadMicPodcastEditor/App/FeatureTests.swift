@@ -527,6 +527,65 @@ enum FeatureTests {
             _ = group
         }
 
+        // Angle banks: the viewer shows 2, 4, 9 or 16 angles at a time, number keys mean "angle N of
+        // the bank on show", and Option-Shift-;/ ' page through the banks, as in Final Cut.
+        do {
+            var p = Project()
+            p.assets = (0..<20).map { i in
+                MediaAsset(id: UUID(), path: "/nonexistent/cam\(i).mov", name: "Cam \(i + 1)",
+                           kind: .video, duration: 100, width: 1920, height: 1080, fps: 30, hasAudio: true)
+            }
+            p.multicamGroups = [MulticamGroup(name: "Banked", angleAssetIDs: p.assets.map(\.id))]
+            let m = EditorModel()
+            m.load(p, url: nil)
+            let g = m.project.multicamGroups![0]
+            check("banks: 20 angles show 16 at a time by default", m.project.angleBankSize(of: g) == 16)
+            check("banks: 20 angles lay out in two banks", m.project.angleBankCount(of: g) == 2)
+            check("banks: the second bank holds the last four angles",
+                  Array(m.project.angleBankRanges(of: g).last ?? 0..<0) == [16, 17, 18, 19],
+                  "\(m.project.angleBankRanges(of: g))")
+            m.setAngleBankSize(4, groupID: g.id)
+            let g4 = m.project.multicamGroups![0]
+            check("banks: four per bank gives five banks", m.project.angleBankCount(of: g4) == 5)
+            m.setAngleBankSize(5, groupID: g4.id)
+            check("banks: a size outside 2, 4, 9, 16 is refused", m.project.angleBankSize(of: g4) == 4)
+            if let data = try? JSONEncoder().encode(m.project), let back = try? JSONDecoder().decode(Project.self, from: data) {
+                check("banks: the setting is saved with the project", back.multicamGroups?.first?.angleBankSize == 4)
+            } else {
+                check("banks: the setting is saved with the project", false, "the project didn't round-trip")
+            }
+            m.showAngleBank(2, of: g4)
+            check("banks: number key 3 on bank 3 is angle 11", m.bankAngle(forNumber: 3, in: g4) == 10,
+                  "\(String(describing: m.bankAngle(forNumber: 3, in: g4)))")
+            check("banks: key 5 does nothing in a bank of four", m.bankAngle(forNumber: 5, in: g4) == nil)
+            m.nextAngleBank(of: g4)
+            m.nextAngleBank(of: g4)
+            m.nextAngleBank(of: g4)
+            check("banks: the next bank stops at the last", m.shownAngleBank(of: g4) == 4)
+            for _ in 0..<5 { m.previousAngleBank(of: g4) }
+            check("banks: the previous bank stops at the first", m.shownAngleBank(of: g4) == 0)
+            m.angleBank = 99
+            check("banks: a bank past the end shows the last", m.shownAngleBank(of: g4) == 4)
+            m.setAngleBankSize(9, groupID: g4.id)
+            let g9 = m.project.multicamGroups![0]
+            check("banks: a smaller bank count clamps the bank on show", m.shownAngleBank(of: g9) == 2)
+            m.showAngleBank(2, of: g9)
+            check("banks: the last bank starts at angle 18", m.bankAngle(forNumber: 1, in: g9) == 18)
+            check("banks: a key past the last angle does nothing", m.bankAngle(forNumber: 3, in: g9) == nil)
+            // Small groups: the default size holds every angle, so a normal shoot is one bank.
+            let q = Project()
+            var held = true
+            for (n, want) in [(1, 2), (2, 2), (3, 4), (4, 4), (5, 9), (9, 9), (10, 16), (16, 16), (17, 16)] {
+                let gg = MulticamGroup(name: "g", angleAssetIDs: (0..<n).map { _ in UUID() })
+                held = held && q.angleBankSize(of: gg) == want && q.angleBankCount(of: gg) == (n + want - 1) / want
+            }
+            check("banks: the default bank size holds every angle", held)
+            check("banks: Option-Shift-; is the previous bank",
+                  ShortcutAction.bankPrevious.defaults.contains(KeyCombo(":", shift: true, option: true)))
+            check("banks: Option-Shift-' is the next bank",
+                  ShortcutAction.bankNext.defaults.contains(KeyCombo("\"", shift: true, option: true)))
+        }
+
         // Delete with a cut selected rejoins it (the click and drag on the timeline select and roll it).
         if let m = makeGroupModel(offsets: [0, 0], durations: [100, 60], allAngleAudio: true) {
             let (model, group) = m

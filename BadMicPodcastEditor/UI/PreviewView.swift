@@ -511,9 +511,47 @@ struct MulticamAngleBar: View {
         return clip.sourceStart + (model.playhead - clip.start) - offset
     }
 
+    /// The banks the angles are laid out in, and which one the viewer shows.
+    private var banks: [Range<Int>] { model.project.angleBankRanges(of: group) }
+    private var shownBank: Int { model.shownAngleBank(of: group) }
+
+    /// The bank switcher at the bottom of the angle viewer: a square per bank to click through, and the
+    /// menu that sets how many angles a bank holds (2, 4, 9 or 16), as Final Cut's viewer does.
+    @ViewBuilder private var bankSwitcher: some View {
+        VStack(spacing: 6) {
+            Menu {
+                ForEach(Project.angleBankSizes, id: \.self) { size in
+                    Button("\(size) Angles per Bank") { model.setAngleBankSize(size, groupID: group.id) }
+                }
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textDim)
+                    .frame(width: 18, height: 18)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            if banks.count > 1 {
+                HStack(spacing: 3) {
+                    ForEach(banks.indices, id: \.self) { b in
+                        Button { model.showAngleBank(b, of: group) } label: {
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(b == shownBank ? Theme.accent : Theme.field)
+                                .frame(width: 14, height: 14)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Bank \(b + 1) of \(banks.count)")
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         HStack(spacing: 6) {
-            ForEach(group.angleAssetIDs.indices, id: \.self) { i in
+            // One bank of angles at a time, as Final Cut's angle viewer shows them.
+            ForEach(banks, id: \.self) { bank in
+            ForEach(bank, id: \.self) { i in
                 let asset = model.project.asset(group.angleAssetIDs[i])
                 VStack(spacing: 4) {
                     if asset?.kind == .audio {
@@ -575,6 +613,8 @@ struct MulticamAngleBar: View {
                         }
                 }
             }
+            }
+            bankSwitcher
         }
         .padding(6)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.panel.opacity(0.85)))
