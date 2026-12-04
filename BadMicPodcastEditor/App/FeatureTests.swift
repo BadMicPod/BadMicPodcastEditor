@@ -1,7 +1,8 @@
 import AVFoundation
 import Foundation
 
-/// Headless feature checks: `BadMic Podcast Editor --test-imports <dir>` and `--test-multicam <dir>`.
+/// Headless feature checks: `BadMic Podcast Editor --test-imports <dir>`, `--test-multicam <dir>`
+/// and `--test-export <dir>`.
 @MainActor
 enum FeatureTests {
     /// Set when the app was started to run checks, so nothing shows an alert or a window.
@@ -24,6 +25,14 @@ enum FeatureTests {
             let dir = URL(fileURLWithPath: args[i + 1])
             Task { @MainActor in
                 let ok = await runMulticam(dir)
+                exit(ok ? 0 : 1)
+            }
+            return
+        }
+        if let i = args.firstIndex(of: "--test-export"), args.count > i + 1 {
+            let dir = URL(fileURLWithPath: args[i + 1])
+            Task { @MainActor in
+                let ok = await runExport(dir)
                 exit(ok ? 0 : 1)
             }
             return
@@ -812,6 +821,161 @@ enum FeatureTests {
         return (m, group)
     }
 
+    // MARK: Export
+
+    /// Writes a project as FCPXML and reads it back with our own importer: the same clips at the
+    /// same times, the angle switch still a switch, the sound still on its own lanes.
+    static func runExport(_ dir: URL) async -> Bool {
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+            if ok {
+                print("PASS \(name)")
+            } else {
+                failures += 1
+                print("FAIL \(name): \(detail())")
+            }
+        }
+        func near(_ a: Double, _ b: Double, _ tolerance: Double = 0.01) -> Bool { abs(a - b) <= tolerance }
+        func track(_ p: Project, _ c: Clip) -> String {
+            if let i = p.videoTracks.firstIndex(where: { $0.id == c.trackID }) { return "v\(i)" }
+            if let i = p.audioTracks.firstIndex(where: { $0.id == c.trackID }) { return "a\(i)" }
+            return "?"
+        }
+        /// Clips of one kind as "track start duration source" lines, in timeline order.
+        func sigs(_ p: Project, _ kind: ClipKind) -> [String] {
+            p.clips.filter { $0.kind == kind }
+                .sorted { ($0.start, $0.id.uuidString) < ($1.start, $1.id.uuidString) }
+                .map { "\(track(p, $0)) \($0.start) \($0.duration) \($0.sourceStart)" }
+        }
+        /// Sound as "start duration source" lines: lanes shift on the way back, the content doesn't.
+        func sound(_ p: Project) -> [String] {
+            p.clips.filter { $0.kind == .audio }
+                .map { "\($0.start) \($0.duration) \($0.sourceStart)" }.sorted()
+        }
+
+        // Media the export points at, made once: the angles carry sound, as real cameras do.
+        let media = dir.appendingPathComponent("generated-fcpxml", isDirectory: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: media, withIntermediateDirectories: true)
+        for (name, seed) in [("export-a.mov", UInt64(1)), ("export-b.mov", UInt64(2))]
+        where !fm.fileExists(atPath: media.appendingPathComponent(name).path) {
+            let made = await writeMovieWithAudio(to: media.appendingPathComponent(name), seconds: 12, seed: seed)
+            check("export: write \(name)", made, "AVAssetWriter failed")
+        }
+        let musicURL = media.appendingPathComponent("music.wav")
+        if !fm.fileExists(atPath: musicURL.path) {
+            do { try writeWAV(randomBursts(seconds: 30, seed: 5), to: musicURL) } catch {
+                check("export: write music.wav", false, "\(error)")
+            }
+        }
+
+        // The project: a multicam window with an angle switch (4–10), a plain clip with its linked
+        // sound (10–12), connected picture and a title above, music below, a dissolve and a marker.
+        let model = EditorModel()
+        guard let camA = await model.media.importFile(media.appendingPathComponent("export-a.mov")),
+              let camB = await model.media.importFile(media.appendingPathComponent("export-b.mov")),
+              let bed = await model.media.importFile(musicURL) else {
+            check("export: probe media", false, "the generated files couldn't be read")
+            return false
+        }
+        model.mutate { p in
+            p.assets = [camA, camB, bed]
+            var group = MulticamGroup(name: "Podcast", angleAssetIDs: [camA.id, camB.id],
+                                      syncOffsets: [0, 0], angleNames: ["Cam A", "Cam B"],
+                                      syncConfidence: [1, 1])
+            group.allAngleAudio = true
+            group.edits = [MulticamEdit(start: 0, duration: 3, videoAngle: 0, audioAngles: [0, 1]),
+                           MulticamEdit(start: 3, duration: 3, videoAngle: 1, audioAngles: [0, 1])]
+            p.multicamGroups = [group]
+            // The window onto the multicam clip: 4–10 on the timeline, from the start of its own time.
+            var window = Clip(trackID: p.videoTracks[0].id, kind: .video, assetID: camA.id,
+                              start: 4, duration: 6)
+            window.multicamGroupID = group.id
+            window.multicamAngle = 0
+            window.multicamCommon = 0
+            window.sourceStart = 0
+            p.clips.append(window)
+            // A plain clip with its sound beside it, on the storyline; a dissolve into it.
+            let link = UUID()
+            var c = Clip(trackID: p.videoTracks[0].id, kind: .video, assetID: camA.id, start: 10, duration: 2)
+            c.linkID = link
+            c.sourceStart = 0
+            c.transitionIn = Transition(kind: .dissolve, duration: 0.5)
+            var sound = Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: camA.id,
+                             start: 10, duration: 2)
+            sound.linkID = link
+            sound.sourceStart = 0
+            // Connected picture above the storyline, and a title over the multicam window.
+            var above = Clip(trackID: p.videoTracks[1].id, kind: .video, assetID: camB.id,
+                             start: 8, duration: 2)
+            above.sourceStart = 0
+            var title = Clip(trackID: p.videoTracks[1].id, kind: .text, start: 4, duration: 2)
+            title.text.string = "Hello"
+            // Music under the opening.
+            var music = Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: bed.id,
+                             start: 0, duration: 4)
+            music.sourceStart = 0
+            p.clips.append(contentsOf: [c, sound, above, title, music])
+            p.markers = [Marker(time: 5, name: "Chapter", tint: .yellow)]
+        }
+
+        let original = model.project
+        let videoBefore = sigs(original, .video)
+        check("export: built two multicam pieces, a clip and connected picture",
+              videoBefore.count == 4, videoBefore.joined(separator: " | "))
+        check("export: sound is four clips", sound(original).count == 4, sound(original).joined(separator: " | "))
+
+        // Write it out, then read it straight back with our own importer.
+        let xml = FCPXMLEncoder.xml(for: original, name: "Round Trip")
+        check("export: FCPXML 1.10", xml.contains("<fcpxml version=\"1.10\">"))
+        check("export: media references", xml.contains("<media-rep kind=\"original-media\""))
+        check("export: real multicam media", xml.contains("<multicam ") && xml.contains("<mc-angle "))
+        check("export: mc-clips pick their angle",
+              xml.contains("<mc-source angleID=\"a0\" srcEnable=\"video\"/>")
+                  && xml.contains("<mc-source angleID=\"a1\" srcEnable=\"video\"/>"))
+        check("export: picture-only mc-clips don't take the angle's sound",
+              xml.contains("srcEnable=\"video\">"))
+        check("export: connected clip and title on lanes", xml.contains("lane=\"1\""))
+        check("export: music on its own lane", xml.contains("lane=\"-1\""))
+        check("export: dissolve written", xml.contains("<transition name=\"Cross Dissolve\""))
+        check("export: marker written", xml.contains("<marker start=\"1s\" value=\"Chapter\"/>"))
+        check("export: gap over the empty opening", xml.contains("<gap offset=\"0s\" duration=\"4s\"/>"))
+        check("export: title text written", xml.contains(">Hello<"))
+
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("badmic-roundtrip-\(UUID().uuidString).fcpxml")
+        do { try Data(xml.utf8).write(to: out) } catch {
+            check("export: write file", false, "\(error)")
+            return false
+        }
+        let back = EditorModel()
+        let ok = await FCPXMLImporter.importProject(from: out, model: back)
+        check("export: reimport succeeds", ok, FCPXMLImporter.lastError ?? "unknown error")
+        guard ok else { return false }
+        check("export: all media found", FCPXMLImporter.missingFiles.isEmpty,
+              FCPXMLImporter.missingFiles.joined(separator: ", "))
+        try? fm.removeItem(at: out)
+
+        let videoAfter = sigs(back.project, .video)
+        check("export: video clips round trip exactly",
+              videoBefore == videoAfter,
+              "\n  was: \(videoBefore.joined(separator: " | "))\n  now: \(videoAfter.joined(separator: " | "))")
+        check("export: sound round trips without doubling",
+              sound(original) == sound(back.project),
+              "\n  was: \(sound(original).joined(separator: " | "))\n  now: \(sound(back.project).joined(separator: " | "))")
+
+        let titleBack = back.project.clips.first { $0.kind == .text }
+        check("export: title round trips", titleBack?.text.string == "Hello" && titleBack.map { track(back.project, $0) } == "v1",
+              "\(titleBack?.text.string ?? "none") on \(titleBack.map { track(back.project, $0) } ?? "?")")
+        let dissolveBack = back.project.clips.first { near($0.start, 10) && $0.kind == .video }
+        check("export: dissolve round trips",
+              dissolveBack?.transitionIn?.kind == .dissolve && near(dissolveBack?.transitionIn?.duration ?? 0, 0.5),
+              "\(String(describing: dissolveBack?.transitionIn))")
+        check("export: frame rate round trips", near(back.project.fps, original.fps), "\(back.project.fps)")
+
+        return failures == 0
+    }
+
     // MARK: Fixtures
 
     /// Mostly quiet, with short loud bursts: the same performance recorded by another mic.
@@ -930,5 +1094,50 @@ enum FeatureTests {
         input.markAsFinished()
         await writer.finishWriting()
         return writer.status == .completed
+    }
+
+    /// A movie with picture and sound, so linked audio and multicam angles have something to play:
+    /// the picture written as usual, then the burst signal cut underneath it.
+    static func writeMovieWithAudio(to url: URL, seconds: Double, seed: UInt64) async -> Bool {
+        let dir = url.deletingLastPathComponent()
+        let stamp = UUID().uuidString
+        let picture = dir.appendingPathComponent(".tmp-\(stamp)-picture.mov")
+        let sound = dir.appendingPathComponent(".tmp-\(stamp)-sound.wav")
+        defer {
+            try? FileManager.default.removeItem(at: picture)
+            try? FileManager.default.removeItem(at: sound)
+        }
+        guard await writeSilentMovie(to: picture, seconds: seconds) else { return false }
+        do { try writeWAV(randomBursts(seconds: seconds, seed: seed), to: sound) } catch { return false }
+
+        // Both tracks in one composition, exported straight through. Writing them with a single
+        // AVAssetWriter stalls: its two inputs wait on each other for interleaved data.
+        let movie = AVURLAsset(url: picture)
+        let bed = AVURLAsset(url: sound)
+        guard let from = movie.tracks(withMediaType: .video).first,
+              let under = bed.tracks(withMediaType: .audio).first else { return false }
+        let mix = AVMutableComposition()
+        guard let video = mix.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let audio = mix.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { return false }
+        let span = CMTimeRange(start: .zero, duration: movie.duration)
+        do {
+            try video.insertTimeRange(span, of: from, at: .zero)
+            try audio.insertTimeRange(CMTimeRange(start: .zero, duration: CMTimeMinimum(bed.duration, span.duration)),
+                                      of: under, at: .zero)
+        } catch { return false }
+        try? FileManager.default.removeItem(at: url)
+        // Passthrough keeps the picture as it was; if the pairing is refused, the exporter
+        // re-encodes instead.
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality] {
+            guard let session = AVAssetExportSession(asset: mix, presetName: preset) else { continue }
+            session.outputURL = url
+            session.outputFileType = .mov
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                session.exportAsynchronously { cont.resume() }
+            }
+            if session.status == .completed { return true }
+            try? FileManager.default.removeItem(at: url)
+        }
+        return false
     }
 }

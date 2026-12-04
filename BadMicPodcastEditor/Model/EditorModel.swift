@@ -1723,6 +1723,28 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Writes the timeline as FCPXML for Final Cut Pro: media references, the storyline with its
+    /// dissolves and markers, connected clips on their lanes, and each multicam group as real
+    /// multicam media whose angle switches stay switchable in Final Cut.
+    func exportFCPXML() {
+        let panel = NSSavePanel()
+        var types: [UTType] = []
+        if let t = UTType(filenameExtension: "fcpxml") { types.append(t) }
+        panel.allowedContentTypes = types.isEmpty ? [.xml] : types + [.xml]
+        panel.nameFieldStringValue = (title.isEmpty ? "Project" : title) + ".fcpxml"
+        panel.prompt = "Export"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let name = title.isEmpty ? "Project" : title
+        do {
+            try Data(FCPXMLEncoder.xml(for: project, name: name).utf8).write(to: url)
+        } catch {
+            let a = BadMicAlert()
+            a.messageText = "Couldn't write that FCPXML"
+            a.informativeText = error.localizedDescription
+            a.runModal()
+        }
+    }
+
     /// Renders the frame under the playhead, for previews.
     func snapshot(at time: Double? = nil) async -> NSImage? {
         await snapshot(of: project, at: time ?? playhead)

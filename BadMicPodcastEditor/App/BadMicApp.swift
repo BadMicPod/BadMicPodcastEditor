@@ -258,6 +258,7 @@ struct BadMicApp: App {
                 Divider()
                 Button("Import Media…") { model.showImportPanel() }.keyboardShortcut(keys.menu(.importMedia))
                 Button("Import Edit XML…") { model.importFCPXML() }
+                Button("Export FCPXML…") { model.exportFCPXML() }
                 Button("Export…") { model.showExport = true }.keyboardShortcut(keys.menu(.export))
             }
             CommandGroup(replacing: .undoRedo) {

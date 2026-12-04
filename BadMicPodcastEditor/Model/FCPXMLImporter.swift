@@ -292,14 +292,26 @@ private final class Walker {
             switch kind {
             case "asset-clip", "video", "audio":
                 let ref = child.attr("ref") ?? ""
+                // What the element shows at all: a <video> element is picture only, <audio> sound
+                // only, and an asset-clip's srcEnable narrows either further — picture-only clips
+                // keep their sound off the clip so it isn't played twice from its own lane.
+                var m = mode
+                if kind == "video" { m.audio = false }
+                if kind == "audio" { m.video = false }
+                switch child.attr("srcEnable") ?? "all" {
+                case "video": m.audio = false
+                case "audio": m.video = false
+                case "none": m = Mode(video: false, audio: false)
+                default: break
+                }
                 if resources.assets[ref] != nil {
                     addMedia(ref, pos: p, duration: duration, source: start, lane: childLane,
-                             window: window, mode: mode, transition: pending)
+                             window: window, mode: m, transition: pending)
                 } else {
                     unresolved.append(ref)
                 }
                 pending = nil
-                walk(child, pos: p, source: start, lane: childLane, window: window, mode: mode)
+                walk(child, pos: p, source: start, lane: childLane, window: window, mode: m)
 
             case "clip", "sync-clip", "gap":
                 pending = nil
@@ -349,16 +361,31 @@ private final class Walker {
     }
 
     /// A multicam clip becomes the angle its `mc-source` elements pick: the video angle for the
-    /// picture and the audio angle for the sound. If they're the same angle, it's one clip.
+    /// picture and the audio angle for the sound. If they're the same angle, it's one clip. The
+    /// clip's own `srcEnable` says which parts it takes at all — a picture-only mc-clip carries its
+    /// sound on separate lanes, so nothing may be pulled back from the angle here.
     private func walkMulticam(_ clip: XMLElement, multicam: XMLElement, pos: Double, start: Double,
                               lane: Int, window: (Double, Double)) {
         let angles = multicam.kids.filter { $0.name == "mc-angle" }
         let sources = clip.kids.filter { $0.name == "mc-source" }
         func angle(_ id: String?) -> XMLElement? { angles.first { $0.attr("angleID") == id } }
-        let videoID = sources.first { ["all", "video"].contains($0.attr("srcEnable") ?? "all") }?.attr("angleID")
-        let audioID = sources.first { ["all", "audio"].contains($0.attr("srcEnable") ?? "all") }?.attr("angleID")
-        let videoAngle = angle(videoID ?? audioID ?? angles.first?.attr("angleID"))
-        let audioAngle = angle(audioID ?? videoID ?? angles.first?.attr("angleID"))
+        let clipEnable = clip.attr("srcEnable") ?? "all"
+        var videoID = sources.first { ["all", "video"].contains($0.attr("srcEnable") ?? "all") }?.attr("angleID")
+        var audioID = sources.first { ["all", "audio"].contains($0.attr("srcEnable") ?? "all") }?.attr("angleID")
+        if clipEnable == "video" || clipEnable == "none" { audioID = nil }
+        if clipEnable == "audio" || clipEnable == "none" { videoID = nil }
+        if sources.isEmpty {
+            // No picks of its own: the first angle supplies whatever the clip allows, as Final Cut does.
+            if clipEnable != "audio" && clipEnable != "none" { videoID = videoID ?? angles.first?.attr("angleID") }
+            if clipEnable != "video" && clipEnable != "none" { audioID = audioID ?? angles.first?.attr("angleID") }
+        } else {
+            // One side named and not the other: the named angle stands in for it, unless the clip
+            // itself has that part turned off.
+            if clipEnable != "audio" && clipEnable != "none" { videoID = videoID ?? audioID }
+            if clipEnable != "video" && clipEnable != "none" { audioID = audioID ?? videoID }
+        }
+        let videoAngle = angle(videoID)
+        let audioAngle = angle(audioID)
 
         if let videoAngle, videoAngle === audioAngle {
             walk(videoAngle, pos: pos, source: start, lane: lane, window: window, mode: .both)
